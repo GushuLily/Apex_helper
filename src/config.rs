@@ -184,7 +184,10 @@ impl Config {
             Ok(text) => text,
             Err(_) => {
                 eprintln!(
-                    "config: 未找到 {}，使用内建默认值",
+                    "config: 未找到 {}，使用内建默认值\n\
+                     config: 提示：运行 \"thread_aim_rs.exe --init-config {}\" 生成配置；\n\
+                     config: 相对 MODEL_PATH 按配置文件所在目录解析，请把配置与模型放对位置。",
+                    path.display(),
                     path.display()
                 );
                 let mut cfg = Config::default();

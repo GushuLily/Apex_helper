@@ -15,6 +15,7 @@
 //! 启动顺序：配置 → Ctrl+C 处理 → ORT 环境（进程内仅一个 Environment）→
 //! 模型 → 输出后端 → 引擎。任何一步失败都给出中文错误并以退出码 1 结束。
 
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -39,6 +40,13 @@ fn main() {
     let _timer = timing::TimerResolution::new();
     if let Err(error) = run() {
         eprintln!("error: {error}");
+        // 双击启动时窗口随退出立即关闭，报错来不及看：交互终端（控制台）
+        // 下等待回车再退出；脚本/管道（非终端）下保持立即退出，不阻塞自动化。
+        if std::io::stdin().is_terminal() {
+            eprintln!("（按回车键退出）");
+            let mut line = String::new();
+            let _ = std::io::stdin().read_line(&mut line);
+        }
         std::process::exit(1);
     }
 }
