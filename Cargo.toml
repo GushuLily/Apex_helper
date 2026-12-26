@@ -1,0 +1,25 @@
+[package]
+name = "thread_aim_rs"
+version = "0.1.0"
+edition = "2021"
+description = "thread_aim 的第一性原理 Rust 重写：DXGI 抓屏 → ONNX(DirectML) 推理 → kmBoxNet/SendInput 鼠标输出"
+license = "MIT"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ort = { version = "2.0.0-rc.15", features = ["directml", "download-binaries", "copy-dylibs"] }
+ctrlc = "3"
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }
+
+[profile.release]
+lto = true
+codegen-units = 1

@@ -1,0 +1,11 @@
+# Rust 构建产物
+/target/
+
+# 旧 C++ 项目（legacy/ 内含自己的 .git，保留完整历史）
+/legacy/
+
+# 运行时状态（卡密、个人调校参数）
+_config.json
+
+# 杂项
+*.pdb
