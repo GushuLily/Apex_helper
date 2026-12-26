@@ -1,6 +1,9 @@
 # Rust 构建产物
 /target/
 
+# 基础运行包（exe + DirectML.dll + Apex.onnx + _config.json 的自包含目录）
+/dist/
+
 # 旧 C++ 项目（legacy/ 内含自己的 .git，保留完整历史）
 /legacy/
 
