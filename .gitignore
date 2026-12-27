@@ -1,17 +1,23 @@
-# Rust 构建产物
-/target/
+# 构建产物
+/build/
+/build_*/
+/bin/
+*.pdb
+*.obj
 
-# 基础运行包（exe + DirectML.dll + Apex.onnx + _config.json 的自包含目录）
-/dist/
+# 第三方依赖缓存（scripts/fetch_deps.ps1 拉取/复制）
+/_deps/
 
-# 旧 C++ 项目（legacy/ 内含自己的 .git，保留完整历史）
-/legacy/
-
-# 运行时状态（卡密、个人调校参数）
+# 运行时状态（卡密已移除，仅个人调校参数）
 _config.json
 
-# 杂项
-*.pdb
-/_scratch/
-# ort 构建缓存（onnxruntime 下载）
+# 自包含运行包
+/dist/
+
+# 旧 C++ 项目（内含自己的 .git，留作只读参考）
+/legacy/
+
+# Rust 遗留
+/target/
 /.ort-cache/
+/_scratch/
