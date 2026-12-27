@@ -1,18 +1,15 @@
-//! thread_aim_rs 库：CLI（src/main.rs）与图形控制台（src/gui_main.rs）共用的模块。
+//! thread_aim_rs 库：单程序（src/main.rs）的引擎模块。
 //!
-//! 管线：capture（DXGI 抓屏）→ frame_pipeline（最新帧）→ engine
-//! （门控/触发/横移/FOV/吸附瞄准）+ strafe（身法辅助）→ movement
-//! （2ms tick 平滑）→ output（SendInput / kmNet）。设计说明见 README.md。
+//! 管线：capture（DXGI 抓屏）→ inference（ONNX）→ aim（选靶/吸附）→
+//! output（SendInput / kmNet 鼠标位移）；hook（WH_KEYBOARD_LL 物理按键）→
+//! strafe（SOCD / Lurch / 连跳）→ output 键盘按键。
 
 pub mod aim;
 pub mod capture;
 pub mod config;
 pub mod engine;
-pub mod frame_pipeline;
+pub mod hook;
 pub mod inference;
 pub mod keys;
-pub mod movement;
 pub mod output;
 pub mod strafe;
-pub mod timing;
-pub mod window;

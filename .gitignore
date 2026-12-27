@@ -12,5 +12,6 @@ _config.json
 
 # 杂项
 *.pdb
+/_scratch/
 # ort 构建缓存（onnxruntime 下载）
 /.ort-cache/

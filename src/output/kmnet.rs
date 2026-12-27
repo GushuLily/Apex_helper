@@ -25,15 +25,17 @@
 
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::config::Config;
-use crate::output::{win32_key_down, BackendError, MouseBackend};
+use crate::output::{win32_key_down, Backend, BackendError};
 
 pub const CMD_CONNECT: u32 = 0xAF3C_2828;
 pub const CMD_MOUSE_MOVE: u32 = 0xAEDE_7345;
 pub const CMD_MOUSE_LEFT: u32 = 0x9823_AE8D;
+#[allow(dead_code)]
+pub const CMD_KEYBOARD_ALL: u32 = 0x123C_2C2F;
 // 以下命令常量是协议参考条目（当前后端未用到中键/右键/滚轮命令）。
 #[allow(dead_code)]
 pub const CMD_MOUSE_MIDDLE: u32 = 0x97A3_AE8D;
@@ -55,8 +57,6 @@ pub const BTN_SIDE2: u32 = 0x10;
 const REPLY_TIMEOUT: Duration = Duration::from_secs(1);
 /// 加密包固定长度。
 const ENCRYPTED_PACKET_LEN: usize = 128;
-/// 普通包长度：头 16 + 鼠标 56。
-const PLAIN_PACKET_LEN: usize = 72;
 
 /// soft_mouse_t：56 字节鼠标载荷。
 #[derive(Clone, Copy)]
@@ -79,6 +79,24 @@ impl SoftMouse {
         ];
         for (index, word) in words.iter().enumerate() {
             buf[index * 4..index * 4 + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        buf
+    }
+}
+
+/// 持续键盘状态：ctrl 修饰位 + 最多 10 个按下中的 VK（官方 soft_keyboard_t）。
+#[derive(Default)]
+struct SoftKb {
+    ctrl: u8,
+    buttons: Vec<i32>,
+}
+
+impl SoftKb {
+    fn to_bytes(&self) -> [u8; 12] {
+        let mut buf = [0u8; 12];
+        buf[0] = self.ctrl;
+        for (index, vk) in self.buttons.iter().take(10).enumerate() {
+            buf[2 + index] = *vk as u8;
         }
         buf
     }
@@ -195,14 +213,12 @@ pub struct KmNetBackend {
     monitor_enabled: bool,
     monitor: Mutex<Option<Monitor>>,
     warned_timeout: AtomicBool,
-    /// 供 click() 的脱离线程回用自身（kmNet 的 C API 是全局函数式，
-    /// 这里用 Weak 自引用来等价实现）。
-    self_ref: Mutex<Option<Weak<KmNetBackend>>>,
+    keyboard: Mutex<SoftKb>,
 }
 
 impl KmNetBackend {
     /// 建立连接：创建 socket → 握手（cmd_connect）→（可选）启动 monitor
-    /// 并 unmask_all。返回 Arc<Self>（click 的脱离线程需要自引用）。
+    /// 并 unmask_all。返回 Arc<Self>。
     pub fn connect(cfg: &Config, monitor_enabled: bool) -> Result<Arc<Self>, BackendError> {
         let ip = cfg.kmnet_ip.trim();
         let port = cfg.kmnet_port.trim();
@@ -237,34 +253,29 @@ impl KmNetBackend {
             monitor_enabled,
             monitor: Mutex::new(None),
             warned_timeout: AtomicBool::new(false),
-            self_ref: Mutex::new(None),
+            keyboard: Mutex::new(SoftKb::default()),
         });
-        *me.self_ref.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(&me));
 
         // 握手：cmd_connect（仅头 16 字节，indexpts=0，与官方 init 一致）。
-        me.send_packet(CMD_CONNECT, 0, None)?;
+        me.send_packet(CMD_CONNECT, 0, &[])?;
         me.recv_reply(true)?;
 
         if monitor_enabled {
-            let monitor_port = if cfg.kmnet_monitor_port > 0 {
-                cfg.kmnet_monitor_port
-            } else {
-                // 随机 1000..=3000（旧版由 protected_settings 提供随机数）。
-                (1000 + me.rng.next_u32() % 2001) as u16
-            };
+            // 随机 1000..=3000（旧版由 protected_settings 提供随机数）。
+            let monitor_port = (1000 + me.rng.next_u32() % 2001) as u16;
             me.start_monitor(monitor_port)?;
         }
 
         Ok(me)
     }
 
-    /// 发送一条命令：头（16B）[+ 鼠标载荷（56B）]。加密时填充到 128B
-    /// 并整包 XXTEA。调用者必须已持有 bus 锁。
+    /// 发送一条命令：头（16B）+ 任意载荷。加密时填充到 128B 并整包 XXTEA。
+    /// 调用者必须已持有 bus 锁。
     fn send_packet(
         &self,
         cmd: u32,
         indexpts: u32,
-        mouse: Option<&SoftMouse>,
+        payload: &[u8],
     ) -> Result<(), BackendError> {
         let mut head = [0u8; 16];
         head[0..4].copy_from_slice(&self.mac.to_le_bytes());
@@ -276,27 +287,23 @@ impl KmNetBackend {
         if self.encrypted {
             let mut buf = [0u8; ENCRYPTED_PACKET_LEN];
             buf[0..16].copy_from_slice(&head);
-            if let Some(mouse) = mouse {
-                buf[16..72].copy_from_slice(&mouse.to_bytes());
-            }
+            buf[16..16 + payload.len()].copy_from_slice(payload);
             xxtea_encrypt(&mut buf, &self.key);
             self.socket.send_to(&buf, self.addr)?;
-        } else if let Some(mouse) = mouse {
-            let mut pkt = [0u8; PLAIN_PACKET_LEN];
-            pkt[0..16].copy_from_slice(&head);
-            pkt[16..72].copy_from_slice(&mouse.to_bytes());
-            self.socket.send_to(&pkt, self.addr)?;
         } else {
-            self.socket.send_to(&head, self.addr)?;
+            let mut pkt = Vec::with_capacity(16 + payload.len());
+            pkt.extend_from_slice(&head);
+            pkt.extend_from_slice(payload);
+            self.socket.send_to(&pkt, self.addr)?;
         }
         Ok(())
     }
 
     /// 锁住总线 → 发送 → 等回包。所有对外命令的唯一入口。
-    fn send_command(&self, cmd: u32, mouse: Option<&SoftMouse>) -> Result<(), BackendError> {
+    fn send_command(&self, cmd: u32, payload: &[u8]) -> Result<(), BackendError> {
         let _guard = self.bus.lock().unwrap_or_else(|e| e.into_inner());
         let indexpts = self.seq.fetch_add(1, Ordering::Relaxed);
-        self.send_packet(cmd, indexpts, mouse)?;
+        self.send_packet(cmd, indexpts, payload)?;
         self.recv_reply(false)?;
         Ok(())
     }
@@ -368,30 +375,12 @@ impl KmNetBackend {
         eprintln!("kmNet: monitor 监听 0.0.0.0:{port}");
 
         // unmask_all：解除全部按键屏蔽（官方客户端初始化同款）。
-        self.send_command(CMD_UNMASK_ALL, None)?;
+        self.send_command(CMD_UNMASK_ALL, &[])?;
         Ok(())
-    }
-
-    fn set_button(&self, bit: u32, cmd: u32, down: bool) -> Result<(), BackendError> {
-        let mouse = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if down {
-                state.button_bits |= bit;
-            } else {
-                state.button_bits &= !bit;
-            }
-            SoftMouse {
-                button: state.button_bits as i32,
-                x: 0,
-                y: 0,
-                wheel: state.wheel,
-            }
-        };
-        self.send_command(cmd, Some(&mouse))
     }
 }
 
-impl MouseBackend for KmNetBackend {
+impl Backend for KmNetBackend {
     fn move_delta(&self, dx: i32, dy: i32) -> Result<(), BackendError> {
         // 官方协议坐标为 signed short（移动线程已夹紧 ±32767，这里双保险）。
         let dx = dx.clamp(-32768, 32767);
@@ -405,39 +394,40 @@ impl MouseBackend for KmNetBackend {
                 wheel: state.wheel,
             }
         };
-        self.send_command(CMD_MOUSE_MOVE, Some(&mouse))
+        self.send_command(CMD_MOUSE_MOVE, &mouse.to_bytes())
     }
 
-    fn set_left(&self, down: bool) -> Result<(), BackendError> {
-        self.set_button(BTN_LEFT, CMD_MOUSE_LEFT, down)
-    }
-
-    fn click(&self, hold_ms: u32) {
-        let hold = hold_ms.clamp(1, 500);
-        let Some(me) = self
-            .self_ref
+    fn set_key(&self, vk: i32, down: bool) -> Result<(), BackendError> {
+        // 官方语义：每次按键变化发送完整键盘状态包（cmd_keyboard_all）。
+        {
+            let mut kb = self.keyboard.lock().unwrap_or_else(|e| e.into_inner());
+            if (0xA0..=0xA7).contains(&vk) {
+                let bit = 1u8 << (vk - 0xA0);
+                if down {
+                    kb.ctrl |= bit;
+                } else {
+                    kb.ctrl &= !bit;
+                }
+            } else if down {
+                if !kb.buttons.contains(&vk) && kb.buttons.len() < 10 {
+                    kb.buttons.push(vk);
+                }
+            } else {
+                kb.buttons.retain(|held| *held != vk);
+            }
+        }
+        let payload = self
+            .keyboard
             .lock()
-            .ok()
-            .and_then(|guard| guard.clone())
-            .and_then(|weak| weak.upgrade())
-        else {
-            return;
-        };
-        // 脱离线程：按下 → 保持 → 释放（与旧版一致，不阻塞调用者）。
-        std::thread::Builder::new()
-            .name("kmnet-click".to_string())
-            .spawn(move || {
-                let _ = me.set_button(BTN_LEFT, CMD_MOUSE_LEFT, true);
-                std::thread::sleep(Duration::from_millis(hold as u64));
-                let _ = me.set_button(BTN_LEFT, CMD_MOUSE_LEFT, false);
-            })
-            .ok();
+            .unwrap_or_else(|e| e.into_inner())
+            .to_bytes();
+        self.send_command(CMD_KEYBOARD_ALL, &payload)
     }
 
     fn button_down(&self, button: &str) -> bool {
         let vk = crate::keys::mouse_button_vk(button);
         if !self.monitor_enabled {
-            // hybrid：触发键只读本机 Win32。
+            // monitor 未启用时只读本机 Win32。
             return win32_key_down(vk);
         }
         if button.is_empty() || button == "none" {
