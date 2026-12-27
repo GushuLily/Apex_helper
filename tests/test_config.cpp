@@ -55,7 +55,7 @@ const config::AppConfig& defaults() {
 TEST_CASE("config: 默认值") {
     const config::AppConfig c = config::default_config();
 
-    CHECK(c.model_path == "Apex.onnx");
+    CHECK(c.model_path == "apex_v26m_416.onnx");
     CHECK(c.input_255 == false);
     CHECK(c.provider == "auto");
     CHECK(c.dml_device_id == 0);
@@ -291,7 +291,7 @@ TEST_CASE("config: 缺失字段保留默认、未知字段忽略、类型不符�
     CHECK(c.input_255 == true);                  // 布尔兼容 0/1
     CHECK(c.ui_scale == doctest::Approx(1.0));   // 类型不符 -> 默认
     CHECK(c.conf_threshold == doctest::Approx(0.5));  // null -> 默认
-    CHECK(c.model_path == "Apex.onnx");          // 缺失 -> 默认
+    CHECK(c.model_path == "apex_v26m_416.onnx");  // 缺失 -> 默认
     CHECK(c.output_backend == "kmnet");          // 缺失 -> 默认（kmnet 为主）
     CHECK(c.fov_radius_px == doctest::Approx(200.0));
     CHECK(c.kmnet_port == 4240);

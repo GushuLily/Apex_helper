@@ -3,7 +3,7 @@
 //
 // JSON 持久化：exe 所在目录下的 config.json（UTF-8、无 BOM、2 空格缩进）。
 // JSON 键名与结构体字段名完全一致（snake_case），例如：
-//   { "model_path": "Apex.onnx", "provider": "auto", "fov_radius_px": 200.0,
+//   { "model_path": "apex_v26m_416.onnx", "provider": "auto", "fov_radius_px": 200.0,
 //     "aim_strength": 0.35, "smoothing": 0.35, "bone_preference": "head", ... }
 // 加载语义：
 //   - 文件不存在 / 不是合法 JSON / 根不是对象 -> 返回 false，out 重置为默认值，err 说明原因；
@@ -32,7 +32,10 @@ inline constexpr int kTurboJumpStartDelayMsDefault = 150;
 
 struct AppConfig {
     // ---- 模型 / 推理 ----
-    std::string model_path = "Apex.onnx";   // ONNX 模型路径（相对 exe 目录；绝对路径原样使用）
+    // ONNX 模型路径（相对 exe 目录；绝对路径原样使用）。
+    // 默认值必须与仓库根/随包模型一致：apex_v26m_416.onnx（26m 多类别，416 输入）；
+    // 若模型文件被用户换掉（如 apex_v26s_320.onnx / 640 单类别），在配置里改这一项即可。
+    std::string model_path = "apex_v26m_416.onnx";
     bool input_255 = false;                 // 预处理归一化：false = /255 → [0,1]；true = 保留 0..255
     std::string provider = "auto";          // 执行提供者：auto（DirectML 优先，失败回退 CPU）| directml | cpu
     int dml_device_id = 0;                  // DirectML 适配器序号（0 = 系统默认）

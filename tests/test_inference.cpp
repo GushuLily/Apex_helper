@@ -1,7 +1,7 @@
 // 推理模块单元测试：
 //   - nms_filter / letterbox / model_to_source 的纯函数行为
 //   - Detector 生命周期与错误处理
-//   - 真实根目录 Apex.onnx 的加载（运行时契约探测）与合成帧 predict
+//   - 真实默认模型 apex_v26m_416.onnx 的加载（运行时契约探测）与合成帧 predict
 // 注意：测试 main 由 test_config.cpp 里的 DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN 提供。
 #include <doctest.h>
 
@@ -34,8 +34,9 @@ bool same_det(const apex::Detection& a, const apex::Detection& b) {
     return a.cx == b.cx && a.cy == b.cy && a.w == b.w && a.h == b.h && a.score == b.score;
 }
 
-// 从当前目录、可执行文件目录及其上溯目录中查找根目录 Apex.onnx。
-std::string find_apex_model() {
+// 从当前目录、可执行文件目录及其上溯目录中查找默认模型 apex_v26m_416.onnx
+// （仓库根或构建输出目录 bin/ 下由 CMake post-build 复制）。
+std::string find_default_model() {
     namespace fs = std::filesystem;
     std::vector<fs::path> bases;
     std::error_code ec;
@@ -52,7 +53,7 @@ std::string find_apex_model() {
     }
 
     for (const fs::path& base : bases) {
-        const fs::path cand = base / "Apex.onnx";
+        const fs::path cand = base / "apex_v26m_416.onnx";
         if (fs::is_regular_file(cand, ec) && !ec) {
             const std::u8string u8 = cand.u8string();
             return std::string(u8.begin(), u8.end());
@@ -453,7 +454,7 @@ TEST_CASE("Detector: 缺失模型 / 非法 provider_pref 导致 init 失败且 e
     CHECK_FALSE(err.empty());
     CHECK_FALSE(det.ready());
 
-    const std::string model = find_apex_model();
+    const std::string model = find_default_model();
     REQUIRE_FALSE(model.empty());
     err = "stale";
     CHECK_FALSE(det.init(model, "cuda", 0, false, err));
@@ -470,12 +471,12 @@ TEST_CASE("Detector: 缺失模型 / 非法 provider_pref 导致 init 失败且 e
 }
 
 // ===========================================================================
-// 真实 Apex.onnx（根目录）
+// 真实默认模型 apex_v26m_416.onnx（根目录 / exe 旁）
 // ===========================================================================
 
-TEST_CASE("Detector: 真实 Apex.onnx 加载（auto，DML 优先/CPU 回退）与合成帧 predict") {
-    const std::string model = find_apex_model();
-    if (model.empty()) FAIL("Apex.onnx not found from cwd/exe dir/ancestors");
+TEST_CASE("Detector: 真实 apex_v26m_416.onnx 加载（auto，DML 优先/CPU 回退）与合成帧 predict") {
+    const std::string model = find_default_model();
+    if (model.empty()) FAIL("apex_v26m_416.onnx not found from cwd/exe dir/ancestors");
 
     apex::Detector det;
     std::string err = "stale";
@@ -483,17 +484,27 @@ TEST_CASE("Detector: 真实 Apex.onnx 加载（auto，DML 优先/CPU 回退）�
     CHECK(err.empty());
     CHECK(det.ready());
 
-    // 运行时探测到的模型契约（Apex.onnx 实测：images [1,3,640,640] -> output0 [1,5,8400]）。
+    // 运行时探测到的模型契约（apex_v26m_416.onnx 实测：images [1,3,416,416] -> output0 [1,300,6]）。
     CHECK(det.model_size() > 0);
-    CHECK(det.model_size() == 640);
+    CHECK(det.model_size() == 416);
     CHECK(det.input_name() == "images");
     CHECK(det.output_name() == "output0");
     const std::string prov = det.provider();
     const bool provider_known = (prov == "directml" || prov == "cpu");
     CHECK(provider_known);
-    CHECK(det.output_layout().find("channels-first") != std::string::npos);
-    CHECK(det.output_layout().find("8400") != std::string::npos);
-    CHECK_FALSE(det.output_is_end2end());  // 640 YOLO11n [1,5,8400]：仍需调用方 NMS
+    // YOLO26 one2one 端到端输出：已做 TopK，不再需要 NMS；行格式 [x1,y1,x2,y2,score,class_id]。
+    CHECK(det.output_layout() == "end2end [1,300,6] (x1,y1,x2,y2,score,class)");
+    CHECK(det.output_is_end2end());  // 端到端 TopK 输出：引擎不得再叠加 NMS
+    // 26m 模型 metadata["names"] 实测为拼音：{0:'di', 1:'wo', 2:'daodi', 3:'fake'}（4 类）。
+    const std::map<int, std::string> names = det.class_names();
+    REQUIRE(names.size() == 4);
+    CHECK(names.at(0) == "di");
+    CHECK(names.at(1) == "wo");
+    CHECK(names.at(2) == "daodi");
+    CHECK(names.at(3) == "fake");
+    CHECK(det.class_name(0) == "di");
+    CHECK(det.class_name(2) == "daodi");
+    CHECK(det.class_name(99).empty());
     if (det.provider() == "cpu") {
         // auto 模式落到 CPU 时一定记录了回退原因。
         CHECK_FALSE(det.fallback_reason().empty());
@@ -509,7 +520,7 @@ TEST_CASE("Detector: 真实 Apex.onnx 加载（auto，DML 优先/CPU 回退）�
         REQUIRE(det.predict(frame.data(), 640, 640, out, err));
         CHECK(err.empty());
         check_candidates_sane(out);
-        CHECK(det.output_layout() == "channels-first [1,5,8400] (4 box + 1 class)");
+        CHECK(det.output_layout() == "end2end [1,300,6] (x1,y1,x2,y2,score,class)");
     }
 
     // 合成帧 2：16:9 非方形帧，触发 letterbox 缩放 + 上下灰边。
@@ -555,7 +566,7 @@ TEST_CASE("Detector: 真实 Apex.onnx 加载（auto，DML 优先/CPU 回退）�
     }
 
     // 可选：exe 旁若存在 26s 模型（apex_v26s_320.onnx），验证端到端输出契约、类别元数据与类别保留。
-    // （该模型不入库；文件不存在时跳过，不影响 Apex.onnx 主流程。）
+    // （该模型不入库；文件不存在时跳过，不影响默认 26m 模型主流程。）
     {
         const std::string v26 = config::resolve_path(config::exe_dir(), "apex_v26s_320.onnx");
         if (std::filesystem::exists(v26)) {
@@ -569,12 +580,12 @@ TEST_CASE("Detector: 真实 Apex.onnx 加载（auto，DML 优先/CPU 回退）�
             // YOLO26 one2one 端到端输出：已做 TopK，不再需要 NMS；行格式 [x1,y1,x2,y2,score,class_id]。
             CHECK(d26.output_layout() == "end2end [1,300,6] (x1,y1,x2,y2,score,class)");
             CHECK(d26.output_is_end2end());  // 26s 端到端 TopK 输出：引擎不得再叠加 NMS
-            const std::map<int, std::string> names = d26.class_names();
-            REQUIRE(names.size() == 4);
-            CHECK(names.at(0) == "敌人");
-            CHECK(names.at(1) == "队友");
-            CHECK(names.at(2) == "倒地");
-            CHECK(names.at(3) == "装置");
+            const std::map<int, std::string> v26_names = d26.class_names();
+            REQUIRE(v26_names.size() == 4);
+            CHECK(v26_names.at(0) == "敌人");
+            CHECK(v26_names.at(1) == "队友");
+            CHECK(v26_names.at(2) == "倒地");
+            CHECK(v26_names.at(3) == "装置");
             CHECK(d26.class_name(0) == "敌人");
             CHECK(d26.class_name(2) == "倒地");
             CHECK(d26.class_name(99).empty());
@@ -617,9 +628,9 @@ TEST_CASE("Detector: 真实 Apex.onnx 加载（auto，DML 优先/CPU 回退）�
     CHECK(det.output_name().empty());
 }
 
-TEST_CASE("Detector: 真实 Apex.onnx 以 CPU provider + input_255=true 推理") {
-    const std::string model = find_apex_model();
-    if (model.empty()) FAIL("Apex.onnx not found from cwd/exe dir/ancestors");
+TEST_CASE("Detector: 真实 apex_v26m_416.onnx 以 CPU provider + input_255=true 推理") {
+    const std::string model = find_default_model();
+    if (model.empty()) FAIL("apex_v26m_416.onnx not found from cwd/exe dir/ancestors");
 
     apex::Detector det;
     std::string err = "stale";
@@ -628,7 +639,7 @@ TEST_CASE("Detector: 真实 Apex.onnx 以 CPU provider + input_255=true 推理")
     CHECK(det.ready());
     CHECK(det.provider() == "cpu");
     CHECK(det.fallback_reason().empty());  // 显式 cpu 不算回退
-    CHECK(det.model_size() == 640);
+    CHECK(det.model_size() == 416);
     CHECK(det.input_name() == "images");
     CHECK(det.output_name() == "output0");
 
