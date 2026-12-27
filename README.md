@@ -87,8 +87,7 @@ cargo test --release --lib
 | `GAME_SENSITIVITY` / `GAME_FOV` | 1.2 / 106 | 游戏灵敏度 / FOV |
 | `AIM_STICK_MAX` / `AIM_STICK_RANGE` | 24 / 96 | 吸附强度 / 范围 |
 | `Y_MOVEMENT_SCALE` | 1.0 | Y 轴比例 |
-| `TRIGGER_BUTTON` / `TRIGGER_BUTTON1` | left / side2 | 主触发 / 中心跟随触发 |
-| `CENTER_FOLLOW_WIDTH_PERCENT` | 80 | 中心带宽度（%） |
+| `TRIGGER_BUTTON` | left | 主触发键（按住才输出瞄准位移） |
 | `FOREGROUND_WINDOW_KEYWORD` | Apex | 前台窗口标题关键字；空不限制 |
 | `OUTPUT_BACKEND` | kmnet | sendinput / kmnet |
 | `KMNET_IP` / `KMNET_PORT` / `KMNET_MAC` | 192.168.2.188 / 4240 / B1D97019 | kmBox 连接 |

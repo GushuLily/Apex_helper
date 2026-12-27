@@ -57,10 +57,6 @@ pub struct Config {
     // ---- 触发与门控 ----
     /// 主瞄准触发键：left / right / side1 / side2 / none。
     pub trigger_button: String,
-    /// 中心跟随触发键：按住且目标位于屏幕中心带内才瞄。
-    pub trigger_button1: String,
-    /// 中心带宽度（占屏宽百分比）。
-    pub center_follow_width_percent: i32,
     /// 前台窗口标题关键字（不区分大小写）；空 = 不限制。
     pub foreground_window_keyword: String,
 
@@ -119,8 +115,6 @@ impl Default for Config {
             aim_stick_range: 96.0,
             y_movement_scale: 1.0,
             trigger_button: "left".to_string(),
-            trigger_button1: "side2".to_string(),
-            center_follow_width_percent: 80,
             foreground_window_keyword: "Apex".to_string(),
             output_backend: "kmnet".to_string(),
             kmnet_ip: "192.168.2.188".to_string(),
@@ -207,7 +201,6 @@ impl Config {
         self.aim_stick_max = self.aim_stick_max.max(0.0);
         self.aim_stick_range = self.aim_stick_range.max(0.0);
         self.y_movement_scale = self.y_movement_scale.clamp(0.0, 1.0);
-        self.center_follow_width_percent = self.center_follow_width_percent.clamp(1, 100);
         self.strafe_lurch_down_ms = self.strafe_lurch_down_ms.clamp(1, 500);
         self.strafe_lurch_gap_ms = self.strafe_lurch_gap_ms.clamp(1, 500);
         self.strafe_turbo_jump_down_ms = self.strafe_turbo_jump_down_ms.clamp(1, 500);

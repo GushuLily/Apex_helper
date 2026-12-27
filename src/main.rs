@@ -567,21 +567,6 @@ impl eframe::App for App {
                     |c| c.trigger_button.clone(),
                     |c, v| c.trigger_button = v,
                 );
-                row_combo(
-                    ui,
-                    "中心跟随键",
-                    &["left", "right", "side1", "side2", "none"],
-                    &cfg,
-                    |c| c.trigger_button1.clone(),
-                    |c, v| c.trigger_button1 = v,
-                );
-                row_num(
-                    ui,
-                    "中心带宽度(%)",
-                    &cfg,
-                    |c| c.center_follow_width_percent as f64,
-                    |c, v| c.center_follow_width_percent = v as i32,
-                );
                 row_num(
                     ui,
                     "吸附强度(px)",

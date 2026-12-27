@@ -82,10 +82,9 @@ pub fn run(
         let cfgc = cfg.lock().unwrap().clone();
         let gate = foreground_ok(&cfgc.foreground_window_keyword);
         let aim_trigger = gate && backend.button_down(&cfgc.trigger_button);
-        let follow_trigger = gate && backend.button_down(&cfgc.trigger_button1);
 
         let mut targets = 0usize;
-        if aim_trigger || follow_trigger {
+        if aim_trigger {
             if capture.capture_into(&mut frame_buf).unwrap_or(false) {
                 match model.infer(&frame_buf, grab_size as u32, &mut input_buf) {
                     Ok(detections) => {
@@ -103,19 +102,9 @@ pub fn run(
                             cfgc.post_y,
                         );
                         let center = grab_size as f64 / 2.0;
-                        let band = grab_size as f64
-                            * cfgc.center_follow_width_percent as f64
-                            / 100.0;
                         let target = aim::select_target(&candidates, center, center, false);
                         let candidate = target.and_then(|index| candidates.get(index));
-                        let active = match (aim_trigger, follow_trigger, candidate) {
-                            (true, _, Some(_)) => true,
-                            (_, true, Some(c)) => {
-                                (c.center_x - center).abs() <= band / 2.0
-                                    && (c.center_y - center).abs() <= band / 2.0
-                            }
-                            _ => false,
-                        };
+                        let active = candidate.is_some();
                         let ads = backend.button_down("right");
                         let fov = if ads && cfgc.fov_limit_ads > 0.0 {
                             cfgc.fov_limit_ads
