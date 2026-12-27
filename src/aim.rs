@@ -1,8 +1,8 @@
 //! 瞄准决策核心。
 //!
-//! 第一性原理分工：本模块只含“纯决策”——坐标换算、选靶、移动曲线、
-//! 后座/旋转状态、准星找色。所有 I/O（抓屏、推理、鼠标输出）都在别的
-//! 模块，因此这里的每个公式都可以直接单元测试。
+//! 第一性原理分工：本模块只含“纯决策”——坐标换算、选靶、吸附曲线。
+//! 所有 I/O（抓屏、推理、鼠标输出）都在别的模块，因此这里的每个公式
+//! 都可以直接单元测试。
 //!
 //! 坐标系约定（与旧版的差异，见 README）：
 //! - 帧 = 抓屏区域（grab_size × grab_size BGRA），1 帧像素 = 1 屏幕像素；
@@ -13,8 +13,6 @@
 //! 旧版帧是模型尺寸（GPU 把 grab 放大到 model），GRAB_SIZE_SCALE ≠ 1 时
 //! 帧像素 ≠ 屏幕像素，mupp 会过冲 1/scale 倍；本版帧直接就是 grab 尺寸，
 //! 从结构上消除这类错误。
-
-use std::time::Instant;
 
 use crate::config::Config;
 
@@ -125,141 +123,16 @@ pub fn apex_mouse_units_per_screen_pixel(
     (degrees_per_pixel / degrees_per_count).max(1e-4)
 }
 
-/// 准星找色：在准星周围半径 `crosshair_search_radius` 的圆形区域内查找
-/// 与目标颜色（每通道容差 `crosshair_color_tolerance`）匹配的像素，取离
-/// 中心最近者；等距时取颜色最接近者。帧为 BGRA。
-/// 返回帧坐标 (x, y)；未启用或没找到时返回 None。
-pub fn find_crosshair_color(
-    frame: &[u8],
-    size: i32,
-    center_x: f64,
-    center_y: f64,
-    cfg: &Config,
-) -> Option<(f64, f64)> {
-    if !cfg.crosshair_color_enabled || size <= 0 || frame.is_empty() {
-        return None;
-    }
-    let radius = cfg.crosshair_search_radius.clamp(1, size / 2);
-    let tolerance = cfg.crosshair_color_tolerance.clamp(0, 255);
-    let min_x = (center_x.floor() as i32 - radius).max(0);
-    let max_x = (center_x.ceil() as i32 + radius).min(size - 1);
-    let min_y = (center_y.floor() as i32 - radius).max(0);
-    let max_y = (center_y.ceil() as i32 + radius).min(size - 1);
-
-    let mut best: Option<(f64, f64)> = None;
-    let mut best_distance_sq = f64::MAX;
-    let mut best_color_sq = i32::MAX;
-    for y in min_y..=max_y {
-        for x in min_x..=max_x {
-            let dx = x as f64 - center_x;
-            let dy = y as f64 - center_y;
-            let distance_sq = dx * dx + dy * dy;
-            if distance_sq > (radius as f64) * (radius as f64) {
-                continue;
-            }
-            let pixel = ((y as usize) * (size as usize) + (x as usize)) * 4;
-            if pixel + 2 >= frame.len() {
-                continue;
-            }
-            let db = frame[pixel] as i32 - cfg.crosshair_color_b;
-            let dg = frame[pixel + 1] as i32 - cfg.crosshair_color_g;
-            let dr = frame[pixel + 2] as i32 - cfg.crosshair_color_r;
-            if dr.abs() > tolerance || dg.abs() > tolerance || db.abs() > tolerance {
-                continue;
-            }
-            let color_sq = dr * dr + dg * dg + db * db;
-            if distance_sq < best_distance_sq
-                || (distance_sq == best_distance_sq && color_sq < best_color_sq)
-            {
-                best = Some((x as f64, y as f64));
-                best_distance_sq = distance_sq;
-                best_color_sq = color_sq;
-            }
-        }
-    }
-    best
-}
-
-/// 后座与旋转状态。逐字复现旧版语义，包括怪癖：
-/// 后座计时只在“左键上升沿”启动（recoil_started_ 仅由左键上升沿设置），
-/// 只按右键不产生后座补偿。旋转角在旧版中从不复位——旋转相位跨松开
-/// 持续累积，本版保留该行为。
-pub struct RecoilState {
-    started_at: Option<Instant>,
-    left_was_down: bool,
-    spin_angle: f64,
-    spin_last_updated: Option<Instant>,
-}
-
-impl RecoilState {
-    pub fn new() -> Self {
-        RecoilState {
-            started_at: None,
-            left_was_down: false,
-            spin_angle: 0.0,
-            spin_last_updated: None,
-        }
-    }
-
-    /// 每帧调用一次：更新左键上升/下降沿状态，返回当前后座下压量
-    /// （鼠标计数）。公式与旧版一致：
-    ///   recoil_down = down × 已按住秒数 × (rate / 50)
-    /// 其中 down = clamp(RECOIL_MANUAL_DOWN, 0, 50)，rate = clamp(1, 500)。
-    pub fn update(&mut self, left_down: bool, right_down: bool, cfg: &Config, now: Instant) -> f64 {
-        if left_down && !self.left_was_down {
-            self.started_at = Some(now);
-        } else if !left_down {
-            self.started_at = None;
-        }
-        self.left_was_down = left_down;
-
-        if left_down || right_down {
-            if let Some(started) = self.started_at {
-                let rate = cfg.recoil_manual_rate.clamp(1.0, 500.0);
-                let down = cfg.recoil_manual_down.clamp(0.0, 50.0);
-                let elapsed_ms = (now - started).as_secs_f64() * 1000.0;
-                return down * elapsed_ms / 1000.0 * rate / 50.0;
-            }
-        }
-        0.0
-    }
-
-    /// 旋转压枪偏移（px）。角度随时间推进：每秒圈数 = rate。
-    /// 注意：返回值直接加进位移命令（不做 mupp 换算）——旧版单位怪癖，
-    /// 保留以维持手感一致（见 README“与旧版的差异”）。
-    pub fn spin(&mut self, cfg: &Config, now: Instant) -> (f64, f64) {
-        let radius = cfg.recoil_spin_radius_px;
-        let cps = cfg.recoil_manual_rate;
-        let direction = if cfg.recoil_spin_counterclockwise {
-            -1.0
-        } else {
-            1.0
-        };
-        if let Some(last) = self.spin_last_updated {
-            let elapsed = (now - last).as_secs_f64();
-            self.spin_angle += direction * elapsed * std::f64::consts::TAU * cps;
-        }
-        self.spin_last_updated = Some(now);
-        (radius * self.spin_angle.cos(), radius * self.spin_angle.sin())
-    }
-}
-
-impl Default for RecoilState {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 /// 瞄准移动决策：返回 (move_x, move_y)，单位鼠标计数（不含 key_strafe
 /// 水平补偿——由引擎按旧版 submit_move 的方式叠加）。
 ///
-/// 逐字复现旧版 apply_move 的四个分支：
-/// - 有目标 + 触发 + 在 FOV 内 + 误差 > 2.5px：曲线 move = x/(x+c)·a，
-///   方向 = 误差/|误差|，× mupp（Y 轴再乘 y_movement_scale）；
-///   后座 > 0 且旋转启用时叠加旋转偏移，后座量加到 Y；
-/// - 死区（≤ 2.5px）/ 无触发 / 超出 FOV / 无目标：只保留后座补偿，
-///   否则返回 (0, 0)（引擎据此 submit 或 cancel）。
-#[allow(clippy::too_many_arguments)]
+/// 吸附模型（用户指定：离目标越近越吸附、越远越不吸附）：
+///   gain(dist) = range / (dist + range)   —— 双曲衰减，单调递减；
+///   move_px = gain × AIM_STICK_MAX        —— dist=0 时取满值（强吸附），
+///                                            dist=range 时减半，越远越弱；
+///   方向 = 误差/|误差|，× mupp（Y 轴再乘 y_movement_scale）。
+/// 死区（≤ 2.5px）内视为已吸住，停止移动避免中心抖动。
+/// 死区 / 无触发 / 超出 FOV / 无目标 → (0, 0)（引擎据此 submit 或 cancel）。
 pub fn compute_aim_move(
     cfg: &Config,
     mupp: f64,
@@ -267,14 +140,8 @@ pub fn compute_aim_move(
     crosshair_x: f64,
     crosshair_y: f64,
     movement_trigger: bool,
-    recoil_down: f64,
     fov_limit: f64,
-    center_click_follow: bool,
-    recoil: &mut RecoilState,
-    now: Instant,
 ) -> (f64, f64) {
-    // 死区：已贴近目标（2.5px 内）视为吸住，停止移动避免中心抖动；
-    // 后座补偿仍然保留。
     const DEADZONE_PX: f64 = 2.5;
 
     if let Some(candidate) = target.filter(|_| movement_trigger) {
@@ -284,41 +151,17 @@ pub fn compute_aim_move(
         let inside_fov = fov_limit <= 0.0 || distance <= fov_limit;
 
         if inside_fov && distance > DEADZONE_PX {
-            // 代数有理函数：move = x/(x+c) × a。
-            // a = 每轴最大移动量（px）；c = 曲线常数（误差达到 c 时移动量
-            // 为其一半）。误差大时移动量趋近 a（天然限速防过冲），误差小
-            // 时按比例平滑收敛（吸住中心）。
-            // 中心左键跟随有独立的最大值 a（0 = 沿用普通 a）。
-            let max_move = if center_click_follow && cfg.center_click_aim_max_move > 0.0 {
-                cfg.center_click_aim_max_move
+            let range = cfg.aim_stick_range;
+            let gain = if distance + range > 0.0 {
+                range / (distance + range)
             } else {
-                cfg.aim_max_move
+                0.0
             };
-            let curve_c = cfg.aim_curve_c;
-            let x = distance;
-            let gain = if x + curve_c > 0.0 { x / (x + curve_c) } else { 0.0 };
-            let mut move_x = 0.0;
-            let mut move_y = 0.0;
-            if x > 0.0 {
-                let move_px = gain * max_move;
-                move_x = (error_x / x) * move_px * mupp;
-                move_y = (error_y / x) * move_px * mupp * cfg.y_movement_scale;
-            }
-            if recoil_down > 0.0 && cfg.recoil_spin_enabled {
-                let (spin_x, spin_y) = recoil.spin(cfg, now);
-                return (move_x + spin_x, move_y + spin_y + recoil_down);
-            }
-            return (move_x, move_y + recoil_down);
+            let move_px = gain * cfg.aim_stick_max;
+            let move_x = (error_x / distance) * move_px * mupp;
+            let move_y = (error_y / distance) * move_px * mupp * cfg.y_movement_scale;
+            return (move_x, move_y);
         }
-    }
-
-    // 无位移：只保留后座补偿，否则停。
-    if recoil_down > 0.0 {
-        if cfg.recoil_spin_enabled {
-            let (spin_x, spin_y) = recoil.spin(cfg, now);
-            return (spin_x, spin_y + recoil_down);
-        }
-        return (0.0, recoil_down);
     }
     (0.0, 0.0)
 }
@@ -372,47 +215,36 @@ mod tests {
     }
 
     #[test]
-    fn curve_converges_and_caps() {
-        // move = x/(x+c)·a：x=c 时为一半，x→∞ 时趋近 a。
-        let c: f64 = 96.0;
-        let a: f64 = 24.0;
-        let gain_at_c: f64 = c / (c + c);
-        assert!((gain_at_c - 0.5f64).abs() < 1e-12f64);
-        let gain_far: f64 = 1e9 / (1e9 + c);
-        assert!(gain_far > 0.99999);
-        assert!(gain_far * a <= a);
-    }
-
-    #[test]
-    fn crosshair_color_finds_nearest_match() {
-        let mut cfg = Config::default();
-        cfg.crosshair_color_enabled = true;
-        cfg.crosshair_color_r = 255;
-        cfg.crosshair_color_g = 0;
-        cfg.crosshair_color_b = 0;
-        cfg.crosshair_color_tolerance = 10;
-        cfg.crosshair_search_radius = 50;
-
-        let size = 100i32;
-        let mut frame = vec![0u8; (size * size * 4) as usize];
-        // 在 (60, 55) 放一个红色像素（BGRA）。
-        let pixel = ((55usize) * (size as usize) + 60) * 4;
-        frame[pixel] = 0; // B
-        frame[pixel + 1] = 0; // G
-        frame[pixel + 2] = 255; // R
-        frame[pixel + 3] = 255;
-        // 在 (70, 55) 放一个较远的红色像素。
-        let pixel2 = ((55usize) * (size as usize) + 70) * 4;
-        frame[pixel2 + 2] = 250;
-
-        let found = find_crosshair_color(&frame, size, 50.0, 50.0, &cfg);
-        assert_eq!(found, Some((60.0, 55.0)));
-    }
-
-    #[test]
-    fn crosshair_color_disabled_returns_none() {
-        let cfg = Config::default(); // crosshair_color_enabled = false
-        let frame = vec![0u8; 16];
-        assert_eq!(find_crosshair_color(&frame, 2, 1.0, 1.0, &cfg), None);
+    fn stickiness_is_stronger_near_and_weaker_far() {
+        // gain(dist) = range/(dist+range)：dist=0 取满值、dist=range 减半、
+        // 越远越弱 —— 即“离目标越近越吸附，越远越不吸附”。
+        let cfg = Config::default(); // aim_stick_max=24, aim_stick_range=96
+        let candidate = |d: f64| Candidate {
+            center_x: d,
+            center_y: 0.0,
+            width: 10.0,
+            height: 10.0,
+            aim_x: d,
+            aim_y: 0.0,
+        };
+        let move_at = |d: f64| {
+            let c = candidate(d);
+            compute_aim_move(&cfg, 1.0, Some(&c), 0.0, 0.0, true, 0.0).0
+        };
+        // dist = range 时恰为一半：24 × 96/192 = 12。
+        assert!((move_at(96.0) - 12.0).abs() < 1e-9);
+        // 单调衰减：越近吸附越强。
+        assert!(move_at(10.0) > move_at(100.0));
+        assert!(move_at(100.0) > move_at(1000.0));
+        // 方向指向目标（正误差 → 正移动）。
+        assert!(move_at(50.0) > 0.0);
+        // 死区：2.5px 内视为已吸住，不再移动。
+        assert_eq!(move_at(1.0), 0.0);
+        // 无触发 → 不动。
+        let c = candidate(50.0);
+        assert_eq!(
+            compute_aim_move(&cfg, 1.0, Some(&c), 0.0, 0.0, false, 0.0),
+            (0.0, 0.0)
+        );
     }
 }

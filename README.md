@@ -8,7 +8,7 @@
 - 语言：Rust（2021 edition，MSVC 工具链，rustc 1.101 验证）
 - 推理：ONNX Runtime 1.31.0（`ort` 2.0.0-rc.15，**静态链接**；DirectML EP 动态依赖
   `DirectML.dll`，构建时由 `copy-dylibs` 自动复制到可执行文件旁）
-- 测试：`cargo test` 29 项（含真实 `Apex.onnx` 的端到端推理测试）
+- 测试：`cargo test` 30 项（含真实 `Apex.onnx` 的端到端推理测试）
 - 旧工程：`legacy/` 是嵌套 git 仓库（保留原历史），外层 `.gitignore` 整体忽略
 
 ---
@@ -47,8 +47,9 @@
 - **可复现构建**：`Cargo.toml` + `Cargo.lock` 锁定全部依赖；onnxruntime 静态链接
   进产物，部署只需一个 exe（外加系统级 `DirectML.dll`，已自动复制）。
 
-Qt GUI 被替换为**命令行 + 1Hz stderr 状态行**（见 §9 差异 (d)(e)）：状态行是 Qt 状态栏的
-终端等价物，去掉了 UI 线程对 33ms 节奏的耦合。
+Qt GUI 被替换为 **egui 图形控制台 + 命令行双入口**（见 §5.1）：GUI 的引擎跑在独立
+线程、UI 线程只读共享状态快照；命令行另保留 1Hz stderr 状态行。两个入口共用同一份
+配置与同一条引擎管线。
 
 ## 3. 架构与数据流
 
@@ -86,27 +87,28 @@ Qt GUI 被替换为**命令行 + 1Hz stderr 状态行**（见 §9 差异 (d)(e)�
 | `src/frame_pipeline.rs` | 单槽最新帧缓冲（`AtomicU64` 代数号 + `Mutex<Vec<u8>>`） |
 | `src/window.rs` | 前台窗口标题关键字匹配（不区分大小写）+ `GetCursorInfo` 光标隐藏检测 |
 | `src/inference.rs` | ort 会话（顺序执行、关内存模式、全图优化）；BGRA→RGB 平面 f32 预处理（同尺寸直通/异尺寸双线性）；输出解析（`[1,5,N]` 与 `[1,N,5]` 两种布局）+ 置信度过滤 + NMS |
-| `src/aim.rs` | 候选框构建、目标选择（nearest/largest）、准星找色、后座状态机、每帧位移合成 |
+| `src/aim.rs` | 候选框构建、目标选择（nearest/largest）、距离衰减吸附曲线、每帧位移合成 |
+| `src/strafe.rs` | 身法助手：LL 键盘钩子 + 工作线程（lurch 顿挫、turbo 跳帮蹲、近战、方向合成与 cfg 键映射） |
 | `src/movement.rs` | 2ms tick 移动线程：全量意图 + 序号取消、最小步长、±100/轴夹紧、失败上报 |
 | `src/output/mod.rs` | `MouseBackend` trait 与后端工厂（sendinput / kmnet / hybrid） |
 | `src/output/sendinput.rs` | `SendInput` 鼠标移动/按键 |
 | `src/output/kmnet.rs` | kmBoxNet UDP 协议：连接握手（等回包 + 1s 超时）、72B 明文/128B XXTEA 加密包、物理键鼠监控端口 |
 | `src/keys.rs` | 按键名→VK 码表（完整参考表）与解析 |
 | `src/timing.rs` | `timeBeginPeriod(1)` RAII + `wait_until_precise`（`TIMECAPS` 校准的精确等待） |
-| `src/engine.rs` | 主循环：门控→触发→后座→横移→FOV→瞄准→提交；1Hz 状态行 |
+| `src/engine.rs` | 主循环：门控→触发→身法参数热更新→横移→FOV→瞄准→提交；1Hz 状态行 |
 
 ### 3.2 每帧语义（与旧版 `run_loop` 一致）
 
 1. **门控**：前台窗口标题含关键字 **且** 系统光标隐藏，才允许产生任何鼠标动作；
 2. **触发键**按下；若触发键是左键且「中心左键按住/脉冲冷却」未过，本帧不触发
    （避免中心左键与开火互相打断）；
-3. **后座**：左键上升沿启动计时；`recoil_down = down × 秒数 × rate/50`；
-   旋转压枪（spin）一旦启动**永不复位**——这是旧版行为，原样保留（见 §9 (b)）；
+3. **身法助手**：每帧先 `strafe.update()` 热更新参数（LL 钩子与工作线程独立运行，
+   不阻塞主循环节奏，见 §3.5）；
 4. **key_strafe**：触发期间按 A/D（异或才生效）→ 水平位移补偿；
 5. **有效 FOV**：右键按下且 `FOV_LIMIT_ADS > 0` → 用 ADS 值；
 6. 有瞄准意图且**取到新帧** → 推理 → 选目标 → 中心左键判定 + 位移；
    无新帧 → 保持上一帧命令（旧版语义）；
-7. 无目标/空闲 → 只保留后座补偿，否则 cancel；松开按住式中心左键；
+7. 无目标/空闲 → cancel；松开按住式中心左键；
 8. **节拍**：`FPS_LIMIT > 0` → 精确等待到帧截止（落后则追赶）；`= 0` → 不限帧。
 
 ### 3.3 移动线程：序号取消与 2ms 细分
@@ -119,14 +121,31 @@ Qt GUI 被替换为**命令行 + 1Hz stderr 状态行**（见 §9 差异 (d)(e)�
   时一次发完（尾步）；整数化后每轴夹紧 ±100；
 - `cancel`（空位移）→ 立即停发，不排队。
 
-### 3.4 瞄准数学（`aim.rs`，与旧版同式）
+### 3.4 瞄准数学（`aim.rs`）
 
 - 误差 `x`（检测框瞄准点 → 准星，屏幕像素）先过**死区**（2.5px）；
-- 增益曲线 `move = x/(x+c) · a`：`c = AIM_CURVE_C`（误差为 c 时移动量恰为 a 的一半），
-  `a = AIM_MAX_MOVE`（中心左键跟随时用 `CENTER_CLICK_AIM_MAX_MOVE`）；
+- **距离衰减吸附曲线** `move = range/(x+range) · a`：`range = AIM_STICK_RANGE`、
+  `a = AIM_STICK_MAX`。离目标越近吸附越强（x→0 时 move→a；x=range 时恰为 a/2），
+  越远越弱（x→∞ 时 move→0）；中心左键跟随共用同一曲线；
 - 屏幕像素 → Apex 鼠标单位的换算 `mupp` 由 `GAME_FOV`、`GAME_SENSITIVITY`、
   屏幕分辨率与 4:3 垂直 FOV 公式推出；
-- 后座下压与旋转压枪的位移**叠加**在瞄准位移之上。
+
+### 3.5 身法助手（`strafe.rs`）
+
+独立于主循环的常驻线程 + `WH_KEYBOARD_LL` 钩子：
+
+- **钩子**只记录物理按键状态与启停热键/lurch 触发边沿，合成事件用 `dwExtraInfo`
+  标记（`SYNTHETIC_TAG`）区分，玩家自己的按键与程序合成键互不污染；
+- **lurch 顿挫**：触发键按住超过 `STRAFE_LURCH_START_DELAY_MS` 后，以
+  `DELAY_MS` 为周期合成「按下 `DOWN_MS`」的当前方向键序列（急停→停顿手感）；
+  `TRAIL_MS` 让刚松开的键继续余韵；
+- **turbo 跳**：独立按键 `STRAFE_TURBO_JUMP_KEY` 驱动，周期连发；`CROUCH_ENABLED`
+  时附带 Ctrl 帮蹲（玩家自己按蹲时让位）；`MELEE_ENABLED` 时在启动延时后按一次 V；
+- **方向合成**：`STRAFE_KEY_MODE=cfg` 时把 WASD 状态映射成游戏绑定的键
+  （W=O S=P A=K D=L，对角 U/Y/I/H），先松后按（reconcile）避免同帧冲突；
+  `wasd` 模式只跑 lurch/turbo，不合成方向键；
+- 主循环每帧 `update()` 热更新参数；启停热键经原子覆盖位与配置开关合成，
+  钩子切换不被引擎每帧回写冲掉。
 
 ## 4. 构建
 
@@ -166,7 +185,7 @@ thread_aim_rs [CONFIG] [--run-for SECONDS] [--init-config PATH]
 运行中每秒向 stderr 输出一行状态（Qt 状态栏的终端等价物）：
 
 ```
-[status] fps=59.0 capture=0.61ms pre/run/post=0.0/0.0/0.0ms move=(0,0) targets=0 crosshair=(0,0) recoil_y=0.00 backend=SendInput ep=DirectML
+[status] fps=59.0 capture=0.61ms pre/run/post=0.0/0.0/0.0ms move=(0,0) targets=0 backend=SendInput ep=DirectML
 ```
 
 无头验证（不需要游戏在前台；本仓库的 `_test_config.json` 即此用途）：
@@ -182,17 +201,24 @@ target\debug\thread_aim_rs.exe _test_config.json --run-for 4
 
 ![GUI 控制台运行中截图](docs/gui.png)
 
-- **左栏**：模型路径（相对配置目录解析；「浏览…」弹出文件选择框，换模型后点
-  「应用并重启」即重载模型）、执行提供程序、模型类型、输入预处理、输出后端与
-  kmNet 参数；「应用并重启」= 保存配置 + 停旧引擎 + 起新引擎；「保存配置」只落盘；
-- **中栏**：全部 `_config.json` 字段的表单（数字框可拖可键入、布尔为勾选框、
-  枚举为下拉框），按 §6 的分组排布；
 - **顶栏**：启动/停止按钮 + 1Hz 实时状态（fps、抓屏/推理耗时、目标数、门控原因等，
-  与 §5 的 `[status]` 行同源）；底部条显示启动错误（中文）或操作通知；
+  与 §5 的 `[status]` 行同源）+ 右侧「保存配置」（只落盘）与「应用并重启」
+  （保存 + 停旧引擎 + 起新引擎，含重新加载模型）；底部条显示启动错误（中文）
+  或操作通知；
+- **功能页签**（四页，覆盖全部 `_config.json` 字段；数字框可拖可键入、布尔为勾选框、
+  枚举为下拉框）：
+  - **瞄准**：触发键、吸附手感（AIM_STICK_MAX/RANGE、GAME_FOV、GAME_SENSITIVITY、
+    Y_MOVEMENT_SCALE、A/D 横移补偿）、中心左键跟随；
+  - **身法**：身法助手总开关与按键、lurch 顿挫、turbo 跳（帮蹲/近战），见 §3.5；
+  - **检测**：类别/置信度/NMS、框内瞄准点、目标筛选、FOV 限制；
+  - **系统**：模型路径（「浏览…」换模型）、执行提供程序、屏幕抓屏、输出后端与
+    kmNet 参数、窗口门控关键字；
+- **最小化到托盘**：点最小化按钮（或 Win+D）窗口隐藏到系统托盘；单击/双击托盘
+  图标恢复，右键弹出菜单（显示主窗口 / 退出）；退出时自动移除托盘图标；
 - 引擎跑在独立线程，GUI 线程只读共享状态快照，停/起不卡界面；
 - 自动化钩子：环境变量 `THREAD_AIM_AUTOSTART=1` → 启动即开始引擎（无人值守验证用）。
 
-换模型流程：左栏 MODEL_PATH 填新文件名（或「浏览…」选择）→ 「应用并重启」→
+换模型流程：系统页 MODEL_PATH 填新文件名（或「浏览…」选择）→ 「应用并重启」→
 顶栏出现「已启动：model_size=… ep=…」通知即成功；失败则底部红条给出中文原因。
 
 ## 6. 配置参考
@@ -237,23 +263,36 @@ target\debug\thread_aim_rs.exe _test_config.json --run-for 4
 |---|---|---|
 | `GAME_SENSITIVITY` | 1.2 | 游戏灵敏度（参与 mupp 换算） |
 | `GAME_FOV` | 106 | 游戏 FOV（参与 mupp 换算） |
-| `AIM_MAX_MOVE` | 24 | 每帧每轴最大移动量（屏幕像素），曲线渐近值 a |
-| `AIM_CURVE_C` | 96 | 曲线常数 c：误差 = c 时移动量为 a 的一半 |
-| `CENTER_CLICK_AIM_MAX_MOVE` | 6 | 中心左键跟随的独立 a；0 = 沿用 `AIM_MAX_MOVE` |
+| `AIM_STICK_MAX` | 24 | 近距离吸附强度 a（屏幕像素）：误差 = 0 时每帧移动上限 |
+| `AIM_STICK_RANGE` | 96 | 吸附衰减范围：误差 = range 时移动量恰为 a/2 |
 | `MIN_MOVE_PX` | 1 | 移动线程每 tick 最小步长（px） |
 | `Y_MOVEMENT_SCALE` | 1 | 垂直位移缩放 |
+| `KEY_STRAFE_MOUSE_ENABLED` | `true` | 触发期间 A/D → 鼠标横移补偿 |
+| `KEY_STRAFE_MOUSE_MOVE_PX` | 5 | 横移补偿步长（px） |
 
-### 后座与横移
+### 身法助手（strafe.rs）
 
 | 键 | 默认 | 说明 |
 |---|---|---|
-| `RECOIL_MANUAL_RATE` | 20 | 单下压频率（次/秒），兼作旋转压枪每秒圈数 |
-| `RECOIL_MANUAL_DOWN` | 0.16 | 单下压幅度基数 |
-| `RECOIL_SPIN_ENABLED` | `true` | 旋转压枪开关 |
-| `RECOIL_SPIN_RADIUS_PX` | 1 | 旋转半径（px） |
-| `RECOIL_SPIN_COUNTERCLOCKWISE` | `true` | 旋转方向 |
-| `KEY_STRAFE_MOUSE_ENABLED` | `true` | 触发期间 A/D → 鼠标横移补偿 |
-| `KEY_STRAFE_MOUSE_MOVE_PX` | 5 | 横移补偿步长（px） |
+| `STRAFE_HELPER_ENABLED` | `true` | 身法助手线程总开关（关 = lurch/turbo/方向合成全停） |
+| `STRAFE_KEY_MODE` | `cfg` | `cfg` = 合成 WASD/对角键（W=O S=P A=K D=L，对角 U/Y/I/H）；`wasd` = 只做 lurch/turbo |
+| `STRAFE_START_HOTKEY` | `0` | 启停热键：开（`"0"` = 禁用） |
+| `STRAFE_STOP_HOTKEY` | `0` | 停 |
+| `STRAFE_DIRECTION_DEBOUNCE_MS` | 0 | 方向防抖（ms）：物理方向稳定该时长后才应用 |
+| `STRAFE_LURCH_ENABLED` | `true` | lurch 急停顿挫开关 |
+| `STRAFE_LURCH_TRIGGER` | `Space` | lurch 触发键（键名同 `TRIGGER_BUTTON` 写法） |
+| `STRAFE_LURCH_START_DELAY_MS` | 150 | 触发键按住多久后开始 lurch |
+| `STRAFE_LURCH_DELAY_MS` | 13 | lurch 循环间隔（ms） |
+| `STRAFE_LURCH_DOWN_MS` | 11 | lurch 每次按下时长（ms） |
+| `STRAFE_LURCH_TRAIL_MS` | 0 | 松键后该键余韵（ms） |
+| `STRAFE_TURBO_JUMP_ENABLED` | `true` | turbo 跳开关 |
+| `STRAFE_TURBO_JUMP_KEY` | `Space` | turbo 跳按键（独立于 lurch 触发键） |
+| `STRAFE_TURBO_JUMP_START_DELAY_MS` | 150 | turbo 启动延时（ms） |
+| `STRAFE_TURBO_JUMP_DELAY_MS` | 10 | turbo 循环间隔（ms） |
+| `STRAFE_TURBO_JUMP_DOWN_MS` | 5 | turbo 按下时长（ms） |
+| `STRAFE_TURBO_JUMP_CROUCH_ENABLED` | `true` | turbo 帮蹲（Ctrl；玩家自己按蹲时让位） |
+| `STRAFE_TURBO_MELEE_ENABLED` | `false` | 近战（V）开关 |
+| `STRAFE_TURBO_MELEE_START_DELAY_MS` | 0 | 近战延时（ms） |
 
 ### 触发键与窗口
 
@@ -265,15 +304,6 @@ target\debug\thread_aim_rs.exe _test_config.json --run-for 4
 | `CENTER_CLICK_WIDTH_PERCENT` | 80 | 中心左键命中的框宽百分比 |
 | `CENTER_CLICK_AIM_ENABLED` | `true` | 中心左键跟随总开关 |
 | `FOREGROUND_WINDOW_KEYWORD` | `Apex` | 前台窗口标题关键字（不区分大小写）；空 = 不限制 |
-
-### 准星找色
-
-| 键 | 默认 | 说明 |
-|---|---|---|
-| `CROSSHAIR_COLOR_ENABLED` | `false` | 用找色代替「屏幕中心」作为准星位置 |
-| `CROSSHAIR_COLOR_R/G/B` | 0/255/0 | 目标颜色 |
-| `CROSSHAIR_COLOR_TOLERANCE` | 40 | 颜色容差 |
-| `CROSSHAIR_SEARCH_RADIUS` | 80 | 搜索半径（px） |
 
 ### 输出后端
 
@@ -305,7 +335,7 @@ target\debug\thread_aim_rs.exe _test_config.json --run-for 4
 | # | 差异 | 理由 |
 |---|---|---|
 | (a) | 抓屏帧 = 抓取尺寸，缩放交给 CPU 双线性预处理 | 旧版在 GPU 上缩放后坐标换算按 1/scale 补偿，`GRAB_SIZE_SCALE≠1` 时存在过移动 bug；本版坐标缩放统一为 `grab_size/model_size`，语义更直白 |
-| (b) | 旋转压枪（spin）启动后永不复位 | 旧版行为原样保留（疑似 quirk，但手感依赖它） |
+| (b) | 后座压枪（manual/spin）整体移除 | 用户要求删除后座功能；相关 `RECOIL_*` 配置键保留兼容（加载时忽略） |
 | (c) | kmNet 握手要求回包 + 每命令 1s 超时 | 旧版发完即忘；局域网内等回包更可靠，超时可诊断 |
 | (d) | CLI 取代 Qt GUI | 去掉 UI 线程与事件循环对主节奏的耦合；配置即 JSON |
 | (e) | 1Hz stderr 状态行取代 Qt 状态栏（33ms 刷新） | 同上；状态行信息密度足够诊断 |
@@ -313,17 +343,21 @@ target\debug\thread_aim_rs.exe _test_config.json --run-for 4
 | (g) | DirectML 不可用时 auto → CPU 并警告 | 旧版直接失败；回退保证无独显机器可跑 |
 | (h) | 抓屏错误每帧轮询、立即退出 | 旧版要等线程 join 后才重抛，期间「盲跑」；本版出错即停 |
 | (i) | 无预览窗口 | 见 §9 |
+| (j) | 准星找色移除，准星 = 屏幕中心 | 用户要求删除该功能；`CROSSHAIR_*` 配置键保留兼容（加载时忽略） |
+| (k) | 瞄准曲线改为距离衰减吸附 `range/(x+range)·a` | 用户要求「离目标越近越吸附，越远越不吸附」；旧式 `x/(x+c)·a` 是远强近弱，语义相反 |
+| (l) | turbo 跳由独立按键驱动 | 旧版 turbo 与 lurch 共用触发键（quicker 停顿会连带起跳）；本版分开，互不干扰 |
+| (m) | 身法助手进程内实现 | 旧版为独立进程 + 共享内存触发；本版为常驻线程 + LL 钩子，少一次进程间往返 |
 
 ## 9. v1 未实现（旧版存在、本版暂缺）
 
-Qt 预览窗口、卡密（trial）系统、双机 JPEG-UDP 视频流（`DLF1` 协议）、StrafeHelper
-独立进程、`MODEL_TYPE` 透传逻辑、kmNet 的键盘/遮罩/LCD/轨迹命令、`target_score_radius`。
+Qt 预览窗口、卡密（trial）系统、双机 JPEG-UDP 视频流（`DLF1` 协议）、
+`MODEL_TYPE` 透传逻辑、kmNet 的键盘/遮罩/LCD/轨迹命令、`target_score_radius`。
 这些都不影响核心瞄准闭环；需要时按 §3 的模块边界逐个补。
 
 ## 10. 测试
 
 ```powershell
-cargo test          # 29 项，约 1 秒（含真实模型端到端测试）
+cargo test          # 30 项，约 1 秒（含真实模型端到端测试）
 ```
 
 覆盖：
@@ -332,8 +366,9 @@ cargo test          # 29 项，约 1 秒（含真实模型端到端测试）
 - **按键表**：全部名称语法 → VK 码；
 - **帧管线**：发布/取帧代数号语义、最新帧覆盖；
 - **移动控制**：最小步长、尾步、序号取消、±100 夹紧、失败上报；
-- **瞄准**：死区、增益曲线端点（x=0 → 0；x=c → a/2；x→∞ → a）、目标选择、
-  mupp 换算、后座状态机（含 spin 不复位 quirk）、中心左键命中带；
+- **瞄准**：死区、吸附曲线（近强远弱单调衰减、x=range → a/2、无触发不动）、
+  目标选择、mupp 换算、中心左键命中带；
+- **身法**：cfg 方向键映射（含对角键）、配置参数传递；
 - **推理**：两种输出布局解析、严格置信度过滤、NMS、IoU、双线性预处理（均匀区域）、
   **真实 `Apex.onnx` 端到端**（preprocess → session.run → postprocess；模型缺失时自动跳过）；
 - **kmNet**：MAC 解析、XXTEA 加解密互逆（镜像解密——legacy 加密的最后一步用
@@ -362,6 +397,7 @@ cargo test          # 29 项，约 1 秒（含真实模型端到端测试）
 │   ├── window.rs              # 前台/光标门控
 │   ├── inference.rs           # ONNX 会话与预处理/后处理
 │   ├── aim.rs                 # 目标选择与位移合成
+│   ├── strafe.rs              # 身法助手（LL 钩子 + 工作线程）
 │   ├── movement.rs            # 2ms tick 移动线程
 │   ├── engine.rs              # 主循环
 │   └── output/                # SendInput / kmNet / hybrid

@@ -495,7 +495,7 @@ mod tests {
         for index in 0..ENCRYPTED_PACKET_LEN {
             plain[index] = (index * 37 + 11) as u8;
         }
-        let mut original = plain;
+        let original = plain;
 
         xxtea_encrypt(&mut plain, &key);
         assert_ne!(plain, original, "加密应当改变内容");

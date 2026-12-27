@@ -55,23 +55,13 @@ pub struct Config {
     // ---- 瞄准输出 ----
     pub game_sensitivity: f64,
     pub game_fov: f64,
-    /// 每帧每轴最大移动量（屏幕像素），曲线渐近值 a。
-    pub aim_max_move: f64,
-    /// 曲线常数 c：误差达到 c 时移动量为 a 的一半。move = x/(x+c)·a。
-    pub aim_curve_c: f64,
-    /// 中心左键跟随的独立 a；0 = 沿用 aim_max_move。
-    pub center_click_aim_max_move: f64,
+    /// 吸附强度：误差为 0 时每帧每轴移动量上限（屏幕像素）。
+    /// 吸附曲线 move = range/(dist+range)·max —— 离目标越近吸附越强，越远越弱。
+    pub aim_stick_max: f64,
+    /// 吸附范围（px）：误差达到该值时吸附量减半；越大远距保留越多吸附。
+    pub aim_stick_range: f64,
     /// 移动线程每 tick 的最小步长（px），避免“一顿一动”。
     pub min_move_px: f64,
-
-    // ---- 后座力 ----
-    /// 单下压频率（每秒次数），同时决定旋转压枪的每秒圈数。
-    pub recoil_manual_rate: f64,
-    /// 单下压幅度基数。
-    pub recoil_manual_down: f64,
-    pub recoil_spin_enabled: bool,
-    pub recoil_spin_radius_px: f64,
-    pub recoil_spin_counterclockwise: bool,
 
     // ---- 触发键横移补偿 ----
     /// 触发键按住时，键盘 A → 鼠标右移、D → 鼠标左移。
@@ -92,13 +82,41 @@ pub struct Config {
     // ---- 输出 ----
     pub y_movement_scale: f64,
 
-    // ---- 准星找色 ----
-    pub crosshair_color_enabled: bool,
-    pub crosshair_color_r: i32,
-    pub crosshair_color_g: i32,
-    pub crosshair_color_b: i32,
-    pub crosshair_color_tolerance: i32,
-    pub crosshair_search_radius: i32,
+    // ---- 身法辅助（旧版 strafe_helper 移植）----
+    /// 身法辅助总开关（仍需前台窗口匹配才生效）。
+    pub strafe_helper_enabled: bool,
+    /// 身法启动热键 / 停止热键（按键名；"0" = 不绑定）。
+    pub strafe_start_hotkey: String,
+    pub strafe_stop_hotkey: String,
+    /// 方向防抖（ms）：物理方向键状态稳定该时长后才应用到合成状态（0 = 关）。
+    pub strafe_direction_debounce_ms: i32,
+    /// "cfg" = 物理 WASD/Space 映射到 Apex cfg 绑定键（O/P/K/L/U/Y/I/H/J）；
+    /// "wasd" = 直接脉冲 WASD 与跳跃键。
+    pub strafe_key_mode: String,
+    // ---- lurch（帮蹲连发）----
+    pub strafe_lurch_enabled: bool,
+    /// lurch 触发键（按住该键才进入 lurch）。
+    pub strafe_lurch_trigger: String,
+    /// 按住触发键后延迟多少 ms 才启动 lurch。
+    pub strafe_lurch_start_delay_ms: i32,
+    /// lurch 脉冲周期：松开相位时长（ms）。
+    pub strafe_lurch_delay_ms: i32,
+    /// lurch 脉冲周期：按下相位时长（ms）。
+    pub strafe_lurch_down_ms: i32,
+    /// 方向键松开后的余韵（ms）：余韵内该方向仍参与 lurch 对角组合。
+    pub strafe_lurch_trail_ms: i32,
+    // ---- turbo jump（连跳）----
+    pub strafe_turbo_jump_enabled: bool,
+    /// turbo 触发键（与 lurch 共用启动延迟参考）。
+    pub strafe_turbo_jump_key: String,
+    pub strafe_turbo_jump_start_delay_ms: i32,
+    pub strafe_turbo_jump_delay_ms: i32,
+    pub strafe_turbo_jump_down_ms: i32,
+    /// 连跳期间自动按住蹲（Ctrl）；玩家自己按蹲时让位。
+    pub strafe_turbo_jump_crouch_enabled: bool,
+    /// 连跳帮近战：turbo 激活后延迟按一下 V。
+    pub strafe_turbo_melee_enabled: bool,
+    pub strafe_turbo_melee_start_delay_ms: i32,
 
     // ---- 鼠标输出后端 ----
     /// sendinput / kmnet / hybrid。
@@ -135,15 +153,9 @@ impl Default for Config {
             target_select: "nearest".to_string(),
             game_sensitivity: 1.2,
             game_fov: 106.0,
-            aim_max_move: 24.0,
-            aim_curve_c: 96.0,
-            center_click_aim_max_move: 6.0,
+            aim_stick_max: 24.0,
+            aim_stick_range: 96.0,
             min_move_px: 1.0,
-            recoil_manual_rate: 20.0,
-            recoil_manual_down: 0.16,
-            recoil_spin_enabled: true,
-            recoil_spin_radius_px: 1.0,
-            recoil_spin_counterclockwise: true,
             key_strafe_mouse_enabled: true,
             key_strafe_mouse_move_px: 5.0,
             trigger_button: "left".to_string(),
@@ -153,12 +165,25 @@ impl Default for Config {
             center_click_aim_enabled: true,
             foreground_window_keyword: "Apex".to_string(),
             y_movement_scale: 1.0,
-            crosshair_color_enabled: false,
-            crosshair_color_r: 0,
-            crosshair_color_g: 255,
-            crosshair_color_b: 0,
-            crosshair_color_tolerance: 40,
-            crosshair_search_radius: 80,
+            strafe_helper_enabled: true,
+            strafe_start_hotkey: "0".to_string(),
+            strafe_stop_hotkey: "0".to_string(),
+            strafe_direction_debounce_ms: 0,
+            strafe_key_mode: "cfg".to_string(),
+            strafe_lurch_enabled: true,
+            strafe_lurch_trigger: "Space".to_string(),
+            strafe_lurch_start_delay_ms: 150,
+            strafe_lurch_delay_ms: 13,
+            strafe_lurch_down_ms: 11,
+            strafe_lurch_trail_ms: 0,
+            strafe_turbo_jump_enabled: true,
+            strafe_turbo_jump_key: "Space".to_string(),
+            strafe_turbo_jump_start_delay_ms: 150,
+            strafe_turbo_jump_delay_ms: 10,
+            strafe_turbo_jump_down_ms: 5,
+            strafe_turbo_jump_crouch_enabled: true,
+            strafe_turbo_melee_enabled: false,
+            strafe_turbo_melee_start_delay_ms: 0,
             output_backend: "kmnet".to_string(),
             kmnet_ip: "192.168.2.188".to_string(),
             kmnet_port: "4240".to_string(),
@@ -234,22 +259,26 @@ impl Config {
         self.fov_limit_ads = self.fov_limit_ads.max(0.0);
         self.game_sensitivity = clamp(self.game_sensitivity, 0.01, 20.0);
         self.game_fov = clamp(self.game_fov, 1.0, 179.0);
-        self.aim_max_move = self.aim_max_move.max(0.0);
-        self.aim_curve_c = self.aim_curve_c.max(0.0);
-        self.center_click_aim_max_move = self.center_click_aim_max_move.max(0.0);
+        self.aim_stick_max = self.aim_stick_max.max(0.0);
+        self.aim_stick_range = self.aim_stick_range.max(0.0);
         self.min_move_px = clamp(self.min_move_px, 0.0, 20.0);
-        self.recoil_manual_rate = clamp(self.recoil_manual_rate, 1.0, 500.0);
-        self.recoil_manual_down = clamp(self.recoil_manual_down, 0.0, 50.0);
-        self.recoil_spin_radius_px = self.recoil_spin_radius_px.max(0.0);
         self.key_strafe_mouse_move_px = clamp(self.key_strafe_mouse_move_px, 0.0, 200.0);
         self.center_click_hold_ms = self.center_click_hold_ms.clamp(0, 500);
         self.center_click_width_percent = self.center_click_width_percent.clamp(1, 100);
         self.y_movement_scale = clamp(self.y_movement_scale, 0.0, 1.0);
-        self.crosshair_color_r = self.crosshair_color_r.clamp(0, 255);
-        self.crosshair_color_g = self.crosshair_color_g.clamp(0, 255);
-        self.crosshair_color_b = self.crosshair_color_b.clamp(0, 255);
-        self.crosshair_color_tolerance = self.crosshair_color_tolerance.clamp(0, 255);
-        self.crosshair_search_radius = self.crosshair_search_radius.clamp(1, 500);
+        if !matches!(self.strafe_key_mode.as_str(), "cfg" | "wasd") {
+            warn("STRAFE_KEY_MODE", "必须为 cfg/wasd，回退 cfg");
+            self.strafe_key_mode = "cfg".into();
+        }
+        self.strafe_direction_debounce_ms = self.strafe_direction_debounce_ms.clamp(0, 500);
+        self.strafe_lurch_start_delay_ms = self.strafe_lurch_start_delay_ms.clamp(0, 2000);
+        self.strafe_lurch_delay_ms = self.strafe_lurch_delay_ms.clamp(1, 1000);
+        self.strafe_lurch_down_ms = self.strafe_lurch_down_ms.clamp(0, 100);
+        self.strafe_lurch_trail_ms = self.strafe_lurch_trail_ms.clamp(0, 300);
+        self.strafe_turbo_jump_start_delay_ms = self.strafe_turbo_jump_start_delay_ms.clamp(0, 2000);
+        self.strafe_turbo_jump_delay_ms = self.strafe_turbo_jump_delay_ms.clamp(1, 1000);
+        self.strafe_turbo_jump_down_ms = self.strafe_turbo_jump_down_ms.clamp(0, 100);
+        self.strafe_turbo_melee_start_delay_ms = self.strafe_turbo_melee_start_delay_ms.clamp(0, 2000);
 
         if self.kmnet_ip.trim().is_empty() {
             self.kmnet_ip = "192.168.2.188".into();
@@ -316,7 +345,7 @@ mod tests {
         let text = serde_json::to_string(&cfg).unwrap();
         let back: Config = serde_json::from_str(&text).unwrap();
         assert_eq!(back.kmnet_port, cfg.kmnet_port);
-        assert_eq!(back.aim_max_move, cfg.aim_max_move);
+        assert_eq!(back.aim_stick_max, cfg.aim_stick_max);
         assert!(text.contains("\"OUTPUT_BACKEND\""));
         assert!(text.contains("\"KMNET_IP\""));
     }

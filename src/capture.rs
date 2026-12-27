@@ -254,9 +254,15 @@ impl Capture {
         Ok(true)
     }
 
-    /// 仅供测试/诊断：确认结构体大小合理（避免 future 兼容性问题）。
-    #[cfg(test)]
-    fn assert_layout() {
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    /// 确认结构体大小合理（避免 future 兼容性问题）。
+    #[test]
+    fn d3d11_box_layout_is_reasonable() {
         assert!(size_of::<D3D11_BOX>() > 0);
     }
 }

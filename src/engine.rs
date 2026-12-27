@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::aim::{self, RecoilState};
+use crate::aim;
 use crate::capture::{Capture, CaptureError};
 use crate::config::Config;
 use crate::frame_pipeline::FramePipeline;
@@ -33,6 +33,7 @@ use crate::inference::{InferenceError, Model};
 use crate::keys;
 use crate::movement::MovementController;
 use crate::output::{BackendError, MouseBackend};
+use crate::strafe::StrafeHelper;
 use crate::timing::wait_until_precise;
 use crate::window::ForegroundGate;
 
@@ -78,9 +79,6 @@ pub struct EngineStatus {
     pub move_x: f64,
     pub move_y: f64,
     pub targets: usize,
-    pub crosshair_x: f64,
-    pub crosshair_y: f64,
-    pub recoil_y: f64,
     pub backend: String,
     pub provider: String,
     /// 当前模型输入尺寸（GUI 显示用）。
@@ -95,6 +93,7 @@ pub struct Engine {
     backend: Arc<dyn MouseBackend>,
     pipeline: Arc<FramePipeline>,
     movement: MovementController,
+    strafe: Option<StrafeHelper>,
     grab_size: i32,
     frame_bytes: usize,
     /// 检测框（模型坐标）→ 帧坐标的缩放：grab_size / model_size。
@@ -124,6 +123,11 @@ impl Engine {
 
         let pipeline = Arc::new(FramePipeline::new(frame_bytes));
         let movement = MovementController::new(cfg.min_move_px, Arc::clone(&backend));
+        let strafe = if cfg.strafe_helper_enabled {
+            Some(StrafeHelper::start(cfg))
+        } else {
+            None
+        };
 
         let capture_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let capture_ms: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
@@ -173,6 +177,7 @@ impl Engine {
             backend,
             pipeline,
             movement,
+            strafe,
             grab_size,
             frame_bytes,
             coordinate_scale,
@@ -210,7 +215,6 @@ impl Engine {
         });
 
         let mut gate = ForegroundGate::new(&cfg.foreground_window_keyword);
-        let mut recoil = RecoilState::new();
         let mut frame_buf = vec![0u8; self.frame_bytes];
         let mut input_buf: Vec<f32> = Vec::new();
 
@@ -225,9 +229,6 @@ impl Engine {
         let mut report_window_start = Instant::now();
         let mut frames_since_report: u64 = 0;
         let mut last_target_count = 0usize;
-        let mut last_crosshair = (0.0f64, 0.0f64);
-        // 每帧循环顶部由 recoil.update 无条件赋值，无需初值。
-        let mut last_recoil_down: f64;
         // 每帧循环顶部无条件赋值（gated 计算之后），无需初值。
         let mut last_gated: bool;
 
@@ -242,6 +243,11 @@ impl Engine {
             }
 
             let loop_start = Instant::now();
+
+            // 身法辅助热更新（引擎每帧把最新配置写入 strafe 线程）。
+            if let Some(strafe) = &self.strafe {
+                strafe.update(cfg);
+            }
 
             // 抓屏线程错误（改进：旧版要等 join 后才重新抛出；此处每帧轮询，
             // 出错立即退出，避免“盲跑”到停止条件）。
@@ -263,15 +269,7 @@ impl Engine {
                             .is_some_and(|until| loop_start < until)));
             let click_trigger =
                 gated && self.backend.button_down(&cfg.trigger_button1);
-            let recoil_left_down = gated && self.backend.button_down("left");
             let recoil_right_down = gated && self.backend.button_down("right");
-
-            last_recoil_down = recoil.update(
-                recoil_left_down,
-                recoil_right_down,
-                cfg,
-                loop_start,
-            );
 
             // key_strafe：触发期间按 A/D → 水平位移补偿（旧版语义）。
             let mut key_strafe_dx = 0.0;
@@ -292,21 +290,11 @@ impl Engine {
 
             let aiming = trigger || click_trigger;
             let movement_trigger = trigger || (click_trigger && cfg.center_click_aim_enabled);
-            let center_click_follow =
-                click_trigger && cfg.center_click_aim_enabled && !trigger;
 
             if aiming {
                 if self.pipeline.take(&mut frame_buf) {
                     let center = self.grab_size as f64 / 2.0;
-                    let crosshair = aim::find_crosshair_color(
-                        &frame_buf,
-                        self.grab_size,
-                        center,
-                        center,
-                        cfg,
-                    )
-                    .unwrap_or((center, center));
-                    last_crosshair = crosshair;
+                    let crosshair = (center, center);
 
                     let detections = self.model.infer(
                         &frame_buf,
@@ -367,16 +355,12 @@ impl Engine {
                                 crosshair.0,
                                 crosshair.1,
                                 movement_trigger,
-                                last_recoil_down,
                                 effective_fov_limit,
-                                center_click_follow,
-                                &mut recoil,
-                                loop_start,
                             );
                             self.submit_move(move_x, move_y, key_strafe_dx, movement_was_down);
                         }
                         None => {
-                            // 无目标：只保留后座补偿，否则按旧版语义取消/保持。
+                            // 无目标：按旧版语义取消/保持。
                             let (move_x, move_y) = aim::compute_aim_move(
                                 cfg,
                                 mupp,
@@ -384,11 +368,7 @@ impl Engine {
                                 crosshair.0,
                                 crosshair.1,
                                 movement_trigger,
-                                last_recoil_down,
                                 effective_fov_limit,
-                                center_click_follow,
-                                &mut recoil,
-                                loop_start,
                             );
                             self.submit_move(move_x, move_y, key_strafe_dx, movement_was_down);
 
@@ -401,7 +381,7 @@ impl Engine {
                 }
                 // 无新帧：保持上一帧命令（旧版语义——推理落后时补偿不中断）。
             } else {
-                // 空闲（旧版 idle()）：后座补偿或取消；松开按住的中心左键。
+                // 空闲（旧版 idle()）：取消；松开按住的中心左键。
                 let (move_x, move_y) = aim::compute_aim_move(
                     cfg,
                     mupp,
@@ -409,11 +389,7 @@ impl Engine {
                     0.0,
                     0.0,
                     movement_trigger,
-                    last_recoil_down,
                     effective_fov_limit,
-                    false,
-                    &mut recoil,
-                    loop_start,
                 );
                 self.submit_move(move_x, move_y, key_strafe_dx, movement_was_down);
 
@@ -454,9 +430,6 @@ impl Engine {
                     move_x: self.movement.last_x() as f64,
                     move_y: self.movement.last_y() as f64,
                     targets: last_target_count,
-                    crosshair_x: last_crosshair.0,
-                    crosshair_y: last_crosshair.1,
-                    recoil_y: last_recoil_down,
                     backend: self.backend.name().to_string(),
                     provider: self.model.provider_name.to_string(),
                     model_size: self.model.model_size,
@@ -464,7 +437,7 @@ impl Engine {
                 };
                 eprintln!(
                     "[status] fps={:.1} capture={:.2}ms pre/run/post={:.1}/{:.1}/{:.1}ms \
-                     move=({},{}) targets={} crosshair=({:.0},{:.0}) recoil_y={:.2} \
+                     move=({},{}) targets={} \
                      backend={} ep={}",
                     snapshot.fps,
                     snapshot.capture_ms,
@@ -474,9 +447,6 @@ impl Engine {
                     snapshot.move_x,
                     snapshot.move_y,
                     snapshot.targets,
-                    snapshot.crosshair_x,
-                    snapshot.crosshair_y,
-                    snapshot.recoil_y,
                     snapshot.backend,
                     snapshot.provider,
                 );
@@ -529,5 +499,8 @@ impl Engine {
             let _ = handle.join();
         }
         self.movement.stop();
+        if let Some(strafe) = &mut self.strafe {
+            strafe.stop();
+        }
     }
 }
