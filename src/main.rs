@@ -529,10 +529,10 @@ impl eframe::App for App {
             });
         });
 
-        if let Some(error) = self.error.take() {
+        if let Some(error) = &self.error {
             ui.colored_label(egui::Color32::from_rgb(220, 80, 80), error);
         }
-        if let Some(notice) = self.notice.take() {
+        if let Some(notice) = &self.notice {
             ui.colored_label(egui::Color32::GRAY, notice);
         }
 

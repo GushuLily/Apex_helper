@@ -17,7 +17,7 @@ use crate::output::Backend;
 use crate::strafe::{self, DirMap};
 
 /// UI 轮询的状态快照。
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Status {
     pub fps: f64,
     pub infer_ms: f64,
@@ -189,4 +189,44 @@ pub fn run(
     strafe::release_all(&mut strafe_state, &|vk, down| {
         let _ = backend.set_key(vk, down);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 无头冒烟：抓屏 + 推理 + 身法 + sendinput 后端全链路跑 2 秒。
+    #[test]
+    fn engine_runs_capture_and_inference() {
+        let model_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("legacy/lib/Apex.onnx");
+        if !model_path.exists() {
+            eprintln!("跳过：{} 不存在", model_path.display());
+            return;
+        }
+        let mut cfg = Config::default();
+        cfg.model_path = model_path.to_string_lossy().to_string();
+        cfg.output_backend = "sendinput".to_string();
+        cfg.fps_limit = 30.0;
+        cfg.foreground_window_keyword = String::new();
+        let cfg = Arc::new(Mutex::new(cfg));
+        let env = ort::init().build().expect("ort 环境");
+        let model = Model::load(&env, &cfg.lock().unwrap(), &model_path).expect("模型加载");
+        let backend = crate::output::make_backend(&cfg.lock().unwrap()).expect("后端创建");
+        let press = crate::hook::start();
+        let dir_map = crate::strafe::default_dir_map();
+        let stop = Arc::new(AtomicBool::new(false));
+        let status = Arc::new(Mutex::new(Status::default()));
+        let (s1, s2) = (status.clone(), stop.clone());
+        let handle = std::thread::spawn(move || {
+            run(cfg, backend, model, s2, s1, press, dir_map);
+        });
+        std::thread::sleep(Duration::from_secs(2));
+        let snap = status.lock().unwrap().clone();
+        stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+        assert!(snap.error.is_none(), "引擎错误：{:?}", snap.error);
+        assert!(snap.fps > 1.0, "帧率过低：{}", snap.fps);
+        assert_eq!(snap.backend, "SendInput");
+    }
 }

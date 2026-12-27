@@ -151,7 +151,7 @@ impl Config {
     /// 加载配置。文件缺失时使用内建默认值（仍视为成功）；JSON 语法错误为致命错误。
     pub fn load(path: &Path) -> Result<Config, String> {
         let text = match fs::read_to_string(path) {
-            Ok(text) => text,
+            Ok(text) => text.trim_start_matches('\u{feff}').to_string(),
             Err(_) => {
                 eprintln!("config: 未找到 {}，使用内建默认值", path.display());
                 let mut cfg = Config::default();
