@@ -130,10 +130,10 @@ mod tray {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CallWindowProcW, CreatePopupMenu, DestroyMenu, FindWindowW, GetCursorPos,
-        GetWindowLongPtrW, GWLP_WNDPROC, HICON, IDI_APPLICATION, IsIconic, IsWindow, LoadIconW,
-        MF_STRING, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, SW_HIDE, SW_RESTORE,
-        TrackPopupMenu, TPM_RIGHTBUTTON, WNDPROC, WM_APP, WM_COMMAND, WM_LBUTTONDBLCLK,
-        WM_LBUTTONUP, WM_RBUTTONUP,
+        GetWindowLongPtrW, GWLP_WNDPROC, HICON, IDI_APPLICATION, IsWindow, LoadIconW,
+        IsWindowVisible, MF_STRING, SetForegroundWindow, SetWindowLongPtrW, ShowWindow,
+        SW_RESTORE, SW_SHOW, TrackPopupMenu, TPM_RIGHTBUTTON, WNDPROC, WM_APP, WM_COMMAND,
+        WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP,
     };
     use windows::core::w;
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
@@ -141,15 +141,12 @@ mod tray {
     const TRAY_ID: u32 = 1;
     /// Shell_NotifyIconW 回调消息：右键/左键事件经消息循环派发到本窗口过程。
     const TRAY_CALLBACK: u32 = WM_APP + 1;
-    /// 窗口尺寸消息：lparam 低 16 位为 0 = 刚被最小化。
-    const WM_SIZE: u32 = 0x0005;
     const IDM_SHOW: usize = 101;
     const IDM_QUIT: usize = 102;
 
     struct State {
         hwnd: HWND,
         orig_proc: WNDPROC,
-        hidden: bool,
         icon_added: bool,
         ctx: Option<egui::Context>,
     }
@@ -231,7 +228,6 @@ mod tray {
         STATE = Some(State {
             hwnd,
             orig_proc,
-            hidden: false,
             icon_added: added,
             ctx: (&*addr_of!(CTX)).clone(),
         });
@@ -247,8 +243,13 @@ mod tray {
 
     unsafe fn restore(state: &mut State) {
         let _ = ShowWindow(state.hwnd, SW_RESTORE);
+        if !IsWindowVisible(state.hwnd).as_bool() {
+            let _ = ShowWindow(state.hwnd, SW_SHOW);
+        }
         let _ = SetForegroundWindow(state.hwnd);
-        state.hidden = false;
+        if let Some(ctx) = state.ctx.clone() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
     }
 
     unsafe fn show_menu(hwnd: HWND) {
@@ -295,19 +296,11 @@ mod tray {
                 }
                 LRESULT(0)
             }
-            WM_SIZE => {
-                // 最小化 → 立即隐藏到托盘（消息驱动，不依赖 egui 重绘）。
-                if (lparam.0 as u32 & 0xFFFF) == 0 && !state.hidden {
-                    let _ = ShowWindow(state.hwnd, SW_HIDE);
-                    state.hidden = true;
-                }
-                CallWindowProcW(state.orig_proc, hwnd, msg, wparam, lparam)
-            }
             _ => CallWindowProcW(state.orig_proc, hwnd, msg, wparam, lparam),
         }
     }
 
-    /// 每帧调用：窗口被最小化 → 隐藏到托盘（图标点击可恢复）。
+    /// 每帧调用：句柄失效重装、图标补挂（恢复由托盘回调与任务栏按钮负责）。
     pub fn poll_minimize() {
         unsafe {
             // 窗口句柄失效（eframe/winit 重建窗口）→ 丢弃旧状态重新安装。
@@ -324,10 +317,6 @@ mod tray {
             };
             if !state.icon_added {
                 retry_add_icon(state);
-            }
-            if !state.hidden && IsIconic(state.hwnd).as_bool() {
-                let _ = ShowWindow(state.hwnd, SW_HIDE);
-                state.hidden = true;
             }
         }
     }
@@ -645,13 +634,6 @@ impl eframe::App for AimApp {
                         self.tab = index;
                     }
                 }
-                ui.separator();
-                ui.label(match self.tab {
-                    1 => "身法助手：触发键急停顿挫（lurch）+ turbo 跳蹲/近战 + 方向合成。",
-                    2 => "检测与目标筛选（YOLOR ONNX 输出后处理）。",
-                    3 => "模型、抓屏、输出后端与窗口门控。",
-                    _ => "吸附瞄准：离目标越近吸附越强，越远越弱。",
-                });
             });
         });
 
@@ -1141,7 +1123,7 @@ impl AimApp {
 fn main() -> Result<(), eframe::Error> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1060.0, 720.0])
+            .with_inner_size([450.0, 800.0])
             // 固定窗宽：各页签按此宽度做双栏适配。
             .with_resizable(false),
         ..Default::default()
