@@ -681,6 +681,7 @@ impl AimApp {
                 left.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
                 left.set_width(left.available_width());
                 left.group(|ui| {
+                    ui.set_width(ui.available_width());
                     ui.heading("吸附手感");
                     row_combo!(
                         ui,
@@ -739,6 +740,7 @@ impl AimApp {
                 right.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
                 right.set_width(right.available_width());
                 right.group(|ui| {
+                    ui.set_width(ui.available_width());
                     ui.heading("中心左键跟随");
                     row_combo!(
                         ui,
@@ -765,6 +767,7 @@ impl AimApp {
                     );
                 });
                 right.group(|ui| {
+                    ui.set_width(ui.available_width());
                     ui.heading("说明");
                     ui.label(
                         "吸附曲线：距离越近 move 越大（上限 AIM_STICK_MAX），\n\
@@ -787,6 +790,7 @@ impl AimApp {
                 left.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
                 left.set_width(left.available_width());
                 left.group(|ui| {
+                    ui.set_width(ui.available_width());
                     ui.heading("总开关与按键");
                     ui.checkbox(
                         &mut self.cfg.strafe_helper_enabled,
@@ -809,6 +813,7 @@ impl AimApp {
                     );
                 });
                 left.group(|ui| {
+                    ui.set_width(ui.available_width());
                     ui.heading("lurch 急停顿挫");
                     ui.checkbox(&mut self.cfg.strafe_lurch_enabled, "STRAFE_LURCH_ENABLED");
                     row_text!(
@@ -850,6 +855,7 @@ impl AimApp {
                 right.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
                 right.set_width(right.available_width());
                 right.group(|ui| {
+                    ui.set_width(ui.available_width());
                     ui.heading("turbo 跳（含帮蹲/近战）");
                     ui.checkbox(
                         &mut self.cfg.strafe_turbo_jump_enabled,
@@ -890,6 +896,7 @@ impl AimApp {
                     );
                 });
                 right.group(|ui| {
+                    ui.set_width(ui.available_width());
                     ui.heading("说明");
                     ui.label(
                         "STRAFE_KEY_MODE=cfg：由本程序合成 WASD/对角键\n\
@@ -913,6 +920,7 @@ impl AimApp {
                 left.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
                 left.set_width(left.available_width());
                 left.group(|ui| {
+                    ui.set_width(ui.available_width());
                     ui.heading("检测与目标");
                     row_num!(ui, "TARGET（类别 id）", &mut self.cfg.target, 0..=80i32);
                     row_num!(
@@ -974,6 +982,7 @@ impl AimApp {
                 right.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
                 right.set_width(right.available_width());
                 right.group(|ui| {
+                    ui.set_width(ui.available_width());
                     ui.heading("说明");
                     ui.label(
                         "TARGET：模型输出的类别 id。\n\
@@ -999,6 +1008,7 @@ impl AimApp {
                 left.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
                 left.set_width(left.available_width());
                 left.group(|ui| {
+                    ui.set_width(ui.available_width());
                     ui.heading("模型与推理");
                     ui.label("MODEL_PATH（相对配置目录或绝对路径）：");
                     ui.horizontal(|ui| {
@@ -1028,6 +1038,7 @@ impl AimApp {
                     ui.label("提示：EXECUTION_PROVIDER=auto 时优先 DirectML，\n不可用则回退 CPU 并警告。");
                 });
                 left.group(|ui| {
+                    ui.set_width(ui.available_width());
                     ui.heading("窗口门控");
                     row_text!(
                         ui,
@@ -1044,6 +1055,7 @@ impl AimApp {
                 right.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
                 right.set_width(right.available_width());
                 right.group(|ui| {
+                    ui.set_width(ui.available_width());
                     ui.heading("屏幕与抓屏");
                     row_num!(ui, "SCREEN_X", &mut self.cfg.screen_x, 720..=7680i32);
                     row_num!(ui, "SCREEN_Y", &mut self.cfg.screen_y, 400..=4320i32);
@@ -1086,6 +1098,7 @@ impl AimApp {
                     );
                 });
                 right.group(|ui| {
+                    ui.set_width(ui.available_width());
                     ui.heading("输出后端");
                     row_combo!(
                         ui,
@@ -1123,7 +1136,7 @@ impl AimApp {
 fn main() -> Result<(), eframe::Error> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([450.0, 800.0])
+            .with_inner_size([800.0, 600.0])
             // 固定窗宽：各页签按此宽度做双栏适配。
             .with_resizable(false),
         ..Default::default()
