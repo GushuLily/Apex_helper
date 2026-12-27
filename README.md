@@ -138,8 +138,8 @@ Qt GUI 被替换为**命令行 + 1Hz stderr 状态行**（见 §9 差异 (d)(e)�
 
 ```powershell
 cargo build --release
-# 产物：target/release/thread_aim_rs.exe（onnxruntime 静态链接在 exe 内；
-# DirectML.dll 由 copy-dylibs 自动复制到 exe 旁，二者缺一不可分发）
+# 产物：target/release/thread_aim_rs.exe（命令行）与 thread_aim_gui.exe（图形控制台，见 §5.1）；
+# onnxruntime 静态链接在 exe 内；DirectML.dll 由 copy-dylibs 自动复制到 exe 旁，缺一不可分发）
 ```
 
 首次生成配置：
@@ -174,6 +174,26 @@ thread_aim_rs [CONFIG] [--run-for SECONDS] [--init-config PATH]
 ```powershell
 target\debug\thread_aim_rs.exe _test_config.json --run-for 4
 ```
+
+### 5.1 图形控制台（thread_aim_gui）
+
+双击 `thread_aim_gui.exe`（或 `cargo run --bin thread_aim_gui`）打开 egui 控制台，
+配置读取与命令行完全同源（exe 同目录 `_config.json`），适合不想碰终端的场合：
+
+![GUI 控制台运行中截图](docs/gui.png)
+
+- **左栏**：模型路径（相对配置目录解析；「浏览…」弹出文件选择框，换模型后点
+  「应用并重启」即重载模型）、执行提供程序、模型类型、输入预处理、输出后端与
+  kmNet 参数；「应用并重启」= 保存配置 + 停旧引擎 + 起新引擎；「保存配置」只落盘；
+- **中栏**：全部 `_config.json` 字段的表单（数字框可拖可键入、布尔为勾选框、
+  枚举为下拉框），按 §6 的分组排布；
+- **顶栏**：启动/停止按钮 + 1Hz 实时状态（fps、抓屏/推理耗时、目标数、门控原因等，
+  与 §5 的 `[status]` 行同源）；底部条显示启动错误（中文）或操作通知；
+- 引擎跑在独立线程，GUI 线程只读共享状态快照，停/起不卡界面；
+- 自动化钩子：环境变量 `THREAD_AIM_AUTOSTART=1` → 启动即开始引擎（无人值守验证用）。
+
+换模型流程：左栏 MODEL_PATH 填新文件名（或「浏览…」选择）→ 「应用并重启」→
+顶栏出现「已启动：model_size=… ep=…」通知即成功；失败则底部红条给出中文原因。
 
 ## 6. 配置参考
 
@@ -328,8 +348,12 @@ cargo test          # 29 项，约 1 秒（含真实模型端到端测试）
 ├── Cargo.toml / Cargo.lock    # 依赖锁定（ort 2.0.0-rc.15 + directml、windows 0.61、ctrlc、serde）
 ├── config.example.json        # 调校样例
 ├── _test_config.json          # 无头验证配置（sendinput + Apex.onnx）
+├── docs/
+│   └── gui.png                # GUI 控制台运行截图
 ├── src/
-│   ├── main.rs                # CLI 与启动顺序
+│   ├── lib.rs                 # 库入口（模块导出，供 CLI 与 GUI 共用）
+│   ├── main.rs                # CLI 入口与启动顺序
+│   ├── gui_main.rs            # egui 图形控制台（eframe + rfd）
 │   ├── config.rs              # 配置加载/默认值/夹紧
 │   ├── keys.rs                # 按键名 → VK
 │   ├── timing.rs              # 计时器分辨率与精确等待

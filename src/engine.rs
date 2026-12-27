@@ -66,6 +66,29 @@ impl From<BackendError> for EngineError {
     }
 }
 
+/// 运行时状态快照：主循环以 1Hz 写入（CLI 的 stderr 状态行与 GUI 的
+/// 状态面板同源于它）。
+#[derive(Debug, Clone, Default)]
+pub struct EngineStatus {
+    pub fps: f64,
+    pub capture_ms: f64,
+    pub preprocess_ms: f64,
+    pub run_ms: f64,
+    pub postprocess_ms: f64,
+    pub move_x: f64,
+    pub move_y: f64,
+    pub targets: usize,
+    pub crosshair_x: f64,
+    pub crosshair_y: f64,
+    pub recoil_y: f64,
+    pub backend: String,
+    pub provider: String,
+    /// 当前模型输入尺寸（GUI 显示用）。
+    pub model_size: u32,
+    /// 门控状态：true = 前台窗口匹配且光标隐藏（即真的在游戏内）。
+    pub gated: bool,
+}
+
 pub struct Engine {
     cfg: Config,
     model: Model,
@@ -162,10 +185,14 @@ impl Engine {
 
     /// 运行主循环，直到 `stop` 置位或 `run_for` 到期。正常返回前会 join
     /// 两个线程并释放按住的左键；抓屏线程的错误会向上传播。
+    ///
+    /// `status`：可选的共享状态快照（GUI 读取）；CLI 传 None 用 stderr
+    /// 状态行。两者始终同步更新。
     pub fn run(
         &mut self,
         stop: Arc<AtomicBool>,
         run_for: Option<Duration>,
+        status: Option<Arc<Mutex<EngineStatus>>>,
     ) -> Result<(), EngineError> {
         let cfg = &self.cfg;
         let mupp = aim::apex_mouse_units_per_screen_pixel(
@@ -201,6 +228,8 @@ impl Engine {
         let mut last_crosshair = (0.0f64, 0.0f64);
         // 每帧循环顶部由 recoil.update 无条件赋值，无需初值。
         let mut last_recoil_down: f64;
+        // 每帧循环顶部无条件赋值（gated 计算之后），无需初值。
+        let mut last_gated: bool;
 
         loop {
             if stop.load(Ordering::Relaxed) {
@@ -224,6 +253,7 @@ impl Engine {
             let foreground_allowed = gate.foreground_matches();
             let cursor_hidden = ForegroundGate::cursor_hidden();
             let gated = foreground_allowed && cursor_hidden;
+            last_gated = gated;
 
             let trigger = gated
                 && self.backend.button_down(&cfg.trigger_button)
@@ -415,24 +445,44 @@ impl Engine {
             // 1Hz 状态行（旧版 Qt 状态栏 ~33ms 刷新的终端等价物）。
             if loop_start.duration_since(last_report) >= Duration::from_secs(1) {
                 let elapsed = report_window_start.elapsed().as_secs_f64().max(1e-6);
+                let snapshot = EngineStatus {
+                    fps: frames_since_report as f64 / elapsed,
+                    capture_ms: self.capture_ms.load(Ordering::Relaxed) as f64 / 1000.0,
+                    preprocess_ms: self.model.last_preprocess_ms,
+                    run_ms: self.model.last_run_ms,
+                    postprocess_ms: self.model.last_postprocess_ms,
+                    move_x: self.movement.last_x() as f64,
+                    move_y: self.movement.last_y() as f64,
+                    targets: last_target_count,
+                    crosshair_x: last_crosshair.0,
+                    crosshair_y: last_crosshair.1,
+                    recoil_y: last_recoil_down,
+                    backend: self.backend.name().to_string(),
+                    provider: self.model.provider_name.to_string(),
+                    model_size: self.model.model_size,
+                    gated: last_gated,
+                };
                 eprintln!(
                     "[status] fps={:.1} capture={:.2}ms pre/run/post={:.1}/{:.1}/{:.1}ms \
                      move=({},{}) targets={} crosshair=({:.0},{:.0}) recoil_y={:.2} \
                      backend={} ep={}",
-                    frames_since_report as f64 / elapsed,
-                    self.capture_ms.load(Ordering::Relaxed) as f64 / 1000.0,
-                    self.model.last_preprocess_ms,
-                    self.model.last_run_ms,
-                    self.model.last_postprocess_ms,
-                    self.movement.last_x(),
-                    self.movement.last_y(),
-                    last_target_count,
-                    last_crosshair.0,
-                    last_crosshair.1,
-                    last_recoil_down,
-                    self.backend.name(),
-                    self.model.provider_name,
+                    snapshot.fps,
+                    snapshot.capture_ms,
+                    snapshot.preprocess_ms,
+                    snapshot.run_ms,
+                    snapshot.postprocess_ms,
+                    snapshot.move_x,
+                    snapshot.move_y,
+                    snapshot.targets,
+                    snapshot.crosshair_x,
+                    snapshot.crosshair_y,
+                    snapshot.recoil_y,
+                    snapshot.backend,
+                    snapshot.provider,
                 );
+                if let Some(shared) = &status {
+                    *shared.lock().unwrap_or_else(|e| e.into_inner()) = snapshot;
+                }
                 last_report = loop_start;
                 report_window_start = loop_start;
                 frames_since_report = 0;

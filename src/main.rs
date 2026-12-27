@@ -21,19 +21,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-mod aim;
-mod capture;
-mod config;
-mod engine;
-mod frame_pipeline;
-mod inference;
-mod keys;
-mod movement;
-mod output;
-mod timing;
-mod window;
-
-use config::Config;
+use thread_aim_rs::config::Config;
+use thread_aim_rs::{engine, inference, output, timing};
 
 fn main() {
     // 全局计时器分辨率 1ms（旧版 TimerResolution RAII 一致）。
@@ -148,7 +137,7 @@ fn run() -> Result<(), String> {
     // ---- 引擎 ----
     let mut engine =
         engine::Engine::new(&cfg, model, backend).map_err(|e| e.to_string())?;
-    engine.run(stop, run_for).map_err(|e| e.to_string())?;
+    engine.run(stop, run_for, None).map_err(|e| e.to_string())?;
     eprintln!("已退出");
     Ok(())
 }
