@@ -14,6 +14,22 @@
 
 namespace config {
 
+// 身法节奏参数的合法区间与默认值（UI、控制器与配置 clamp 共用，避免三处范围漂移）。
+inline constexpr int kTransitionMsMin = 0;
+inline constexpr int kTransitionMsMax = 200;
+inline constexpr int kTransitionMsDefault = 50;
+inline constexpr int kLurchMsMin = 5;
+inline constexpr int kLurchMsMax = 100;
+inline constexpr int kLurchDownMsDefault = 30;
+inline constexpr int kLurchUpMsDefault = 20;
+inline constexpr int kTurboJumpMsMin = 5;
+inline constexpr int kTurboJumpMsMax = 100;
+inline constexpr int kTurboJumpDownMsDefault = 13;
+inline constexpr int kTurboJumpUpMsDefault = 11;
+inline constexpr int kTurboJumpStartDelayMsMin = 50;
+inline constexpr int kTurboJumpStartDelayMsMax = 500;
+inline constexpr int kTurboJumpStartDelayMsDefault = 150;
+
 struct AppConfig {
     // ---- 模型 / 推理 ----
     std::string model_path = "Apex.onnx";   // ONNX 模型路径（相对 exe 目录；绝对路径原样使用）
@@ -38,6 +54,16 @@ struct AppConfig {
     // ---- 身法（物理 WASD/Space → cfg 键输出 + 按住 Space 触发 Lurch 脉冲；无 SOCD） ----
     bool strafe_enabled = true;             // 身法工具总开关
     std::string strafe_cfg_path = "autoexec.cfg";  // 游戏侧绑定文件（相对 exe 目录；键位映射真源）
+    // 方向切换过渡：旧移动方向集合 ∪ 新移动方向集合 先输出 transition_ms，再稳定到新集合；
+    // 0 = 关闭过渡（瞬时切换，保留 V1.0 旧行为）。仅影响移动键，不参与 JUMP 状态机。
+    int transition_ms = kTransitionMsDefault;
+    // Lurch 连发：按住 Space 时移动键的按下 / 抬起时长（全局共用，所有方向同一节奏）。
+    int lurch_down_ms = kLurchDownMsDefault;
+    int lurch_up_ms = kLurchUpMsDefault;
+    // Turbo Jump 连发：按住 Space 后先保持 J 的启动延迟，再按 down/up 时长循环。
+    int turbo_jump_start_delay_ms = kTurboJumpStartDelayMsDefault;
+    int turbo_jump_down_ms = kTurboJumpDownMsDefault;
+    int turbo_jump_up_ms = kTurboJumpUpMsDefault;
 
     // ---- 输出 ----
     std::string output_backend = "kmnet";   // 输出后端：kmnet（kmBoxNet，主）| sendinput（SendInput，备用）

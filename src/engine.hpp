@@ -11,8 +11,8 @@
 //   - hook 线程    ：安装 WH_KEYBOARD_LL 并泵消息（钩子回调只做入队与热键切换），
 //                    同步身法开关 / 重新解析 autoexec.cfg / 发布身法状态。
 //                    独立于身法 tick 线程，避免后端的阻塞调用拖延钩子回调。
-//   - strafe 线程  ：StrafeController::run()（物理 WASD/Space → cfg 键输出 + 按住 Space 的 Lurch 脉冲；
-//                    退出时抬起注入键）。
+//   - strafe 线程  ：StrafeController::run()（物理 WASD/Space → cfg 键输出 + 方向切换过渡 +
+//                    按住 Space 的 Lurch/Turbo Jump 连发；退出时抬起注入键）。
 //   - output 线程  ：按输出配置（backend/ip/port/连接码）初始化/切换后端；kmnet 断线自动重连由后端负责。
 //
 // 配置：Engine 持有 shared_ptr<const AppConfig> 快照，set_config() 原子替换（内部先 clamp）。
@@ -107,6 +107,7 @@ struct Status {
     bool strafe_enabled = true;
     std::set<apex::Direction> strafe_directions;
     std::set<int> strafe_injected_keys;
+    bool strafe_transition_active = false; // 方向集合变化后的过渡计时进行中
     bool strafe_lurch_active = false;      // 按住 Space：Lurch 脉冲状态机已激活
     bool strafe_lurch_phase_down = false;  // Lurch 当前相位：true = 按下移动键，false = 抬起
     bool strafe_turbo_jump_active = false;     // 按住 Space：Turbo Jump 连发状态机已激活

@@ -238,9 +238,11 @@ std::FILE* open_emit_log(const std::string& path) {
     std::FILE* f = _wfopen(p.c_str(), L"wb");
     if (f == nullptr) return nullptr;
     std::fputs("# apex_helper strafe emit log v1 | local time with ms | "
-               "input=physical key accepted, lurch=state change, emit=backend key call\n",
+               "input=physical key accepted, transition/lurch/jumpauto=state change, emit=backend key call\n",
                f);
-    std::fputs("# emit line: <time> | emit <KEY> down=<0/1> ok=<0/1> | lurch=<0/1> phase=<off/down/up> | dirs=<...> sent=<...>\n", f);
+    std::fputs("# emit line: <time> | emit <KEY> down=<0/1> ok=<0/1> | trans=<0/1> move=<...> "
+               "| lurch=<0/1> phase=<off/down/up> | jumpauto=<0/1> jphase=<off/down/up> | dirs=<...> sent=<...>\n",
+               f);
     std::fflush(f);
     return f;
 }
@@ -426,16 +428,22 @@ StrafeController::StrafeController(apex::KeyMap keymap, output::Backend* backend
       echo_suppression_(backend != nullptr && backend->kind() == output::BackendKind::Kmnet),
       keymap_(std::move(keymap)),
       enabled_(options.enabled),
+      transition_ms_(std::clamp(options.transition_ms, config::kTransitionMsMin, config::kTransitionMsMax)),
       lurch_enabled_(options.lurch_enabled),
-      lurch_down_ms_(std::clamp(options.lurch_down_ms, 1, 1000)),
-      lurch_up_ms_(std::clamp(options.lurch_up_ms, 1, 1000)),
+      lurch_down_ms_(std::clamp(options.lurch_down_ms, config::kLurchMsMin, config::kLurchMsMax)),
+      lurch_up_ms_(std::clamp(options.lurch_up_ms, config::kLurchMsMin, config::kLurchMsMax)),
       turbo_jump_enabled_(options.turbo_jump_enabled),
-      turbo_jump_start_delay_ms_(std::clamp(options.turbo_jump_start_delay_ms, 0, 5000)),
-      turbo_jump_down_ms_(std::clamp(options.turbo_jump_down_ms, 1, 1000)),
-      turbo_jump_up_ms_(std::clamp(options.turbo_jump_up_ms, 1, 1000)) {
+      turbo_jump_start_delay_ms_(std::clamp(options.turbo_jump_start_delay_ms,
+                                            config::kTurboJumpStartDelayMsMin,
+                                            config::kTurboJumpStartDelayMsMax)),
+      turbo_jump_down_ms_(std::clamp(options.turbo_jump_down_ms, config::kTurboJumpMsMin,
+                                     config::kTurboJumpMsMax)),
+      turbo_jump_up_ms_(std::clamp(options.turbo_jump_up_ms, config::kTurboJumpMsMin,
+                                   config::kTurboJumpMsMax)) {
     log_ = open_emit_log(options.log_path);
     if (log_ != nullptr) {
         emit_log_line(log_, "start keymap_bindings=" + std::to_string(keymap_.vk_to_dirs.size()) +
+                                " transition_ms=" + std::to_string(transition_ms_) +
                                 " lurch=" + (lurch_enabled_ ? "1" : "0") + " down_ms=" +
                                 std::to_string(lurch_down_ms_) + " up_ms=" +
                                 std::to_string(lurch_up_ms_) + " turbo=" +
@@ -472,6 +480,22 @@ void StrafeController::set_enabled(bool enabled) {
 bool StrafeController::enabled() const {
     std::lock_guard<std::mutex> lk(state_mtx_);
     return enabled_;
+}
+
+void StrafeController::set_timing(int transition_ms, int lurch_down_ms, int lurch_up_ms,
+                                  int turbo_jump_start_delay_ms, int turbo_jump_down_ms,
+                                  int turbo_jump_up_ms) {
+    std::lock_guard<std::mutex> lk(state_mtx_);
+    transition_ms_ = std::clamp(transition_ms, config::kTransitionMsMin, config::kTransitionMsMax);
+    lurch_down_ms_ = std::clamp(lurch_down_ms, config::kLurchMsMin, config::kLurchMsMax);
+    lurch_up_ms_ = std::clamp(lurch_up_ms, config::kLurchMsMin, config::kLurchMsMax);
+    turbo_jump_start_delay_ms_ = std::clamp(turbo_jump_start_delay_ms,
+                                            config::kTurboJumpStartDelayMsMin,
+                                            config::kTurboJumpStartDelayMsMax);
+    turbo_jump_down_ms_ =
+        std::clamp(turbo_jump_down_ms, config::kTurboJumpMsMin, config::kTurboJumpMsMax);
+    turbo_jump_up_ms_ =
+        std::clamp(turbo_jump_up_ms, config::kTurboJumpMsMin, config::kTurboJumpMsMax);
 }
 
 void StrafeController::push_event(const apex::KeyEvent& ev) {
@@ -511,8 +535,17 @@ bool StrafeController::tick(std::uint64_t now_ms) {
     const bool was_lurch_phase = lurch_phase_down_;
     const bool was_turbo_active = turbo_jump_active_;
     const bool was_turbo_phase = turbo_jump_phase_down_;
+    const bool was_transition_active = transition_active_;
+    bool transition_changed = false;
+    std::set<apex::Direction> effective_move;  // 当前生效移动方向（不含 JUMP）
     if (!enabled_) {
         dirs_.clear();
+        raw_move_dirs_.clear();
+        move_dirs_initialized_ = false;
+        transition_active_ = false;
+        transition_from_dirs_.clear();
+        transition_to_dirs_.clear();
+        transition_start_ms_ = 0;
         lurch_active_ = false;
         lurch_phase_down_ = false;
         lurch_next_ms_ = 0;
@@ -521,6 +554,61 @@ bool StrafeController::tick(std::uint64_t now_ms) {
         turbo_jump_next_ms_ = 0;
     } else {
         dirs_ = compute_directions(keymap_, held_);
+        // 方向切换过渡：只在移动方向集合（F/B/L/R，排除 JUMP）变化时启动/重置。
+        //   新方向 = 本 tick 的物理移动集合；旧方向 = 变化前的物理移动集合（正常为 raw_move_dirs_）。
+        //   唯一例外：此前已完全抬起、仍在抬起过渡中（旧物理集合为空但当前仍生效旧过渡），
+        //   此时用仍生效的过渡集合衔接（保证“先抬 W 再按 A”仍能先出 WA）。
+        //   过渡输出 = 旧 ∪ 新，持续 transition_ms；过渡中变化立刻替换 from/to 并重置计时，
+        //   旧计时作废、不排队，也不累积更早的历史方向（如 W→A→D 只保留 A∪D，不残留 W）。
+        std::set<apex::Direction> raw_move;
+        for (const apex::Direction d : dirs_) {
+            if (apex::is_move_direction(d)) raw_move.insert(d);
+        }
+        if (transition_ms_ <= 0) {
+            transition_active_ = false;
+            transition_from_dirs_.clear();
+            transition_to_dirs_.clear();
+            transition_start_ms_ = 0;
+            raw_move_dirs_ = raw_move;
+            move_dirs_initialized_ = true;
+        } else if (!move_dirs_initialized_) {
+            // 启用后的首拍 / 重新启用：直接以当前物理移动方向为稳定基准，不从空集合过渡。
+            transition_active_ = false;
+            transition_from_dirs_.clear();
+            transition_to_dirs_.clear();
+            transition_start_ms_ = 0;
+            raw_move_dirs_ = raw_move;
+            move_dirs_initialized_ = true;
+        } else if (raw_move != raw_move_dirs_) {
+            std::set<apex::Direction> from_dirs;
+            if (raw_move_dirs_.empty() && transition_active_) {
+                // 旧物理集合已为空：沿用仍在保持的抬起过渡集合，跨拍换向时输出 WA 而不是直接 A。
+                from_dirs = transition_from_dirs_;
+                from_dirs.insert(transition_to_dirs_.begin(), transition_to_dirs_.end());
+            } else {
+                // 只取上一拍物理集合，避免把更早的历史方向继续带入（不堆积）。
+                from_dirs = raw_move_dirs_;
+            }
+            transition_from_dirs_ = std::move(from_dirs);
+            transition_to_dirs_ = raw_move;
+            transition_active_ = true;
+            transition_start_ms_ = now_ms;
+            raw_move_dirs_ = raw_move;
+            transition_changed = true;
+        }
+        if (transition_active_ &&
+            now_ms >= transition_start_ms_ + static_cast<std::uint64_t>(transition_ms_)) {
+            transition_active_ = false;
+            transition_from_dirs_.clear();
+            transition_to_dirs_.clear();
+            transition_changed = true;
+        }
+        if (transition_active_) {
+            effective_move = transition_from_dirs_;
+            effective_move.insert(transition_to_dirs_.begin(), transition_to_dirs_.end());
+        } else {
+            effective_move = raw_move;
+        }
         // Lurch 状态机：物理 Space 按住（hold）即进入，不是只看按下沿；不受方向键顺序/去抖影响。
         //   进入当拍 = 按下相位；之后每 down_ms 抬起、每 up_ms 按下。松开 Space 立即退出。
         const bool space_down = held_.count(VK_SPACE) != 0;
@@ -572,6 +660,15 @@ bool StrafeController::tick(std::uint64_t now_ms) {
                 emit_log_line(log_, "lurch active=0 phase=off dirs=" + dirs_text(dirs_));
             }
         }
+        if (transition_changed || was_transition_active != transition_active_) {
+            if (transition_active_) {
+                emit_log_line(log_, "transition active=1 from=" + dirs_text(transition_from_dirs_) +
+                                        " to=" + dirs_text(transition_to_dirs_) +
+                                        " dirs=" + dirs_text(effective_move));
+            } else {
+                emit_log_line(log_, "transition active=0 dirs=" + dirs_text(raw_move_dirs_));
+            }
+        }
         if (was_turbo_active != turbo_jump_active_ ||
             (turbo_jump_active_ && was_turbo_phase != turbo_jump_phase_down_)) {
             if (turbo_jump_active_) {
@@ -590,7 +687,9 @@ bool StrafeController::tick(std::uint64_t now_ms) {
     if (backend_ == nullptr) return false;
 
     const auto emit_context = [&]() {
-        return std::string(" | lurch=") + (lurch_active_ ? "1" : "0") + " phase=" +
+        return std::string(" | trans=") + (transition_active_ ? "1" : "0") +
+               " move=" + dirs_text(effective_move) +
+               " | lurch=" + (lurch_active_ ? "1" : "0") + " phase=" +
                (lurch_active_ ? (lurch_phase_down_ ? "down" : "up") : "off") +
                " jumpauto=" + (turbo_jump_active_ ? "1" : "0") + " jphase=" +
                (turbo_jump_active_ ? (turbo_jump_phase_down_ ? "down" : "up") : "off") +
@@ -606,11 +705,9 @@ bool StrafeController::tick(std::uint64_t now_ms) {
     std::set<int> target;
     if (enabled_) {
         std::set<int> want;
-        // 移动键：Lurch 激活时只在“按下相位”输出；否则持续输出当前移动方向。
-        std::set<apex::Direction> move_dirs = dirs_;
-        move_dirs.erase(apex::Direction::JUMP);
+        // 移动键：方向取当前过渡并集或稳定新方向；Lurch 激活时只在“按下相位”输出。
         if (!lurch_active_ || lurch_phase_down_) {
-            want = desired_keys(keymap_, move_dirs);
+            want = desired_keys(keymap_, effective_move);
         }
         // 跳跃键：Turbo Jump 激活时只在“按下相位”输出（由连发状态机决定）；否则按住 Space 即保持 J。
         if (dirs_.count(apex::Direction::JUMP) != 0 &&
@@ -677,6 +774,12 @@ void StrafeController::run() {
         sent_.clear();
     }
     dirs_.clear();
+    raw_move_dirs_.clear();
+    move_dirs_initialized_ = false;
+    transition_active_ = false;
+    transition_from_dirs_.clear();
+    transition_to_dirs_.clear();
+    transition_start_ms_ = 0;
 }
 
 void StrafeController::request_stop() {
@@ -698,6 +801,13 @@ StrafeSnapshot StrafeController::snapshot() const {
     s.lurch_phase_down = lurch_phase_down_;
     s.turbo_jump_active = turbo_jump_active_;
     s.turbo_jump_phase_down = turbo_jump_phase_down_;
+    s.transition_active = transition_active_;
+    s.effective_move_directions = raw_move_dirs_;
+    if (transition_active_) {
+        s.transition_directions = transition_from_dirs_;
+        s.transition_directions.insert(transition_to_dirs_.begin(), transition_to_dirs_.end());
+        s.effective_move_directions = s.transition_directions;
+    }
     return s;
 }
 

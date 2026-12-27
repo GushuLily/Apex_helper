@@ -69,6 +69,12 @@ TEST_CASE("config: 默认值") {
 
     CHECK(c.strafe_enabled == true);
     CHECK(c.strafe_cfg_path == "autoexec.cfg");
+    CHECK(c.transition_ms == 50);
+    CHECK(c.lurch_down_ms == 30);
+    CHECK(c.lurch_up_ms == 20);
+    CHECK(c.turbo_jump_start_delay_ms == 150);
+    CHECK(c.turbo_jump_down_ms == 13);
+    CHECK(c.turbo_jump_up_ms == 11);
 
     CHECK(c.output_backend == "kmnet");
     CHECK(c.kmnet_ip == "192.168.2.188");
@@ -90,6 +96,12 @@ TEST_CASE("config: 默认值") {
     CHECK(clamped.trigger_vk == c.trigger_vk);
     CHECK(clamped.bone_preference == c.bone_preference);
     CHECK(clamped.strafe_cfg_path == c.strafe_cfg_path);
+    CHECK(clamped.transition_ms == c.transition_ms);
+    CHECK(clamped.lurch_down_ms == c.lurch_down_ms);
+    CHECK(clamped.lurch_up_ms == c.lurch_up_ms);
+    CHECK(clamped.turbo_jump_start_delay_ms == c.turbo_jump_start_delay_ms);
+    CHECK(clamped.turbo_jump_down_ms == c.turbo_jump_down_ms);
+    CHECK(clamped.turbo_jump_up_ms == c.turbo_jump_up_ms);
     CHECK(clamped.output_backend == c.output_backend);
     CHECK(clamped.kmnet_ip == c.kmnet_ip);
     CHECK(clamped.kmnet_port == c.kmnet_port);
@@ -116,6 +128,12 @@ TEST_CASE("config: save -> load 全字段往返一致") {
 
     in.strafe_enabled = false;
     in.strafe_cfg_path = "cfg/custom.cfg";
+    in.transition_ms = 75;
+    in.lurch_down_ms = 42;
+    in.lurch_up_ms = 28;
+    in.turbo_jump_start_delay_ms = 180;
+    in.turbo_jump_down_ms = 20;
+    in.turbo_jump_up_ms = 17;
 
     in.output_backend = "sendinput";
     in.kmnet_ip = "10.0.0.7";
@@ -140,6 +158,12 @@ TEST_CASE("config: save -> load 全字段往返一致") {
     CHECK(body.find("nms_iou") == std::string::npos);
     CHECK(body.find("target_class_priority") == std::string::npos);
     CHECK(body.find("\"aim_strength\"") != std::string::npos);
+    CHECK(body.find("\"transition_ms\"") != std::string::npos);
+    CHECK(body.find("\"lurch_down_ms\"") != std::string::npos);
+    CHECK(body.find("\"lurch_up_ms\"") != std::string::npos);
+    CHECK(body.find("\"turbo_jump_start_delay_ms\"") != std::string::npos);
+    CHECK(body.find("\"turbo_jump_down_ms\"") != std::string::npos);
+    CHECK(body.find("\"turbo_jump_up_ms\"") != std::string::npos);
     CHECK(body.back() == '\n');
 
     config::AppConfig out = config::default_config();
@@ -164,6 +188,12 @@ TEST_CASE("config: save -> load 全字段往返一致") {
 
     CHECK(out.strafe_enabled == false);
     CHECK(out.strafe_cfg_path == "cfg/custom.cfg");
+    CHECK(out.transition_ms == 75);
+    CHECK(out.lurch_down_ms == 42);
+    CHECK(out.lurch_up_ms == 28);
+    CHECK(out.turbo_jump_start_delay_ms == 180);
+    CHECK(out.turbo_jump_down_ms == 20);
+    CHECK(out.turbo_jump_up_ms == 17);
 
     CHECK(out.output_backend == "sendinput");
     CHECK(out.kmnet_ip == "10.0.0.7");
@@ -265,6 +295,12 @@ TEST_CASE("config: 缺失字段保留默认、未知字段忽略、类型不符�
     CHECK(c.output_backend == "kmnet");          // 缺失 -> 默认（kmnet 为主）
     CHECK(c.fov_radius_px == doctest::Approx(200.0));
     CHECK(c.kmnet_port == 4240);
+    CHECK(c.transition_ms == defaults().transition_ms);
+    CHECK(c.lurch_down_ms == defaults().lurch_down_ms);
+    CHECK(c.lurch_up_ms == defaults().lurch_up_ms);
+    CHECK(c.turbo_jump_start_delay_ms == defaults().turbo_jump_start_delay_ms);
+    CHECK(c.turbo_jump_down_ms == defaults().turbo_jump_down_ms);
+    CHECK(c.turbo_jump_up_ms == defaults().turbo_jump_up_ms);
 }
 
 TEST_CASE("config: 非法枚举/越界值在加载时被 clamp") {
@@ -282,6 +318,12 @@ TEST_CASE("config: 非法枚举/越界值在加载时被 clamp") {
         "kmnet_port": 70000,
         "overlay_hotkey_vk": -7,
         "ui_scale": 99.0,
+        "transition_ms": 999,
+        "lurch_down_ms": 0,
+        "lurch_up_ms": 999,
+        "turbo_jump_start_delay_ms": 10,
+        "turbo_jump_down_ms": 1,
+        "turbo_jump_up_ms": 500,
         "model_path": "",
         "strafe_cfg_path": "",
         "kmnet_ip": "",
@@ -304,6 +346,12 @@ TEST_CASE("config: 非法枚举/越界值在加载时被 clamp") {
     CHECK(c.kmnet_port == 65535);
     CHECK(c.overlay_hotkey_vk == 0);
     CHECK(c.ui_scale == doctest::Approx(3.0));
+    CHECK(c.transition_ms == 200);
+    CHECK(c.lurch_down_ms == 5);
+    CHECK(c.lurch_up_ms == 100);
+    CHECK(c.turbo_jump_start_delay_ms == 50);
+    CHECK(c.turbo_jump_down_ms == 5);
+    CHECK(c.turbo_jump_up_ms == 100);
     CHECK(c.model_path == defaults().model_path);
     CHECK(c.strafe_cfg_path == defaults().strafe_cfg_path);
     CHECK(c.kmnet_ip == defaults().kmnet_ip);
@@ -353,11 +401,18 @@ TEST_CASE("config: 保存时先 clamp 副本再落盘，不修改调用方") {
     c.output_backend = "bogus";
     c.trigger_vk = 5000;
     c.kmnet_port = 70000;
+    c.transition_ms = -30;
+    c.lurch_down_ms = 1000;
+    c.lurch_up_ms = -1;
+    c.turbo_jump_start_delay_ms = 9000;
+    c.turbo_jump_down_ms = 0;
+    c.turbo_jump_up_ms = 999;
 
     std::string err;
     REQUIRE(config::save_config(tf.str(), c, err));
     CHECK(err.empty());
     CHECK(c.fov_radius_px == doctest::Approx(99999.0));  // 调用方不变
+    CHECK(c.transition_ms == -30);  // 调用方不变
 
     config::AppConfig loaded;
     REQUIRE(config::load_config(tf.str(), loaded, err));
@@ -366,6 +421,50 @@ TEST_CASE("config: 保存时先 clamp 副本再落盘，不修改调用方") {
     CHECK(loaded.output_backend == "kmnet");
     CHECK(loaded.trigger_vk == 254);
     CHECK(loaded.kmnet_port == 65535);
+    CHECK(loaded.transition_ms == 0);
+    CHECK(loaded.lurch_down_ms == 100);
+    CHECK(loaded.lurch_up_ms == 5);
+    CHECK(loaded.turbo_jump_start_delay_ms == 500);
+    CHECK(loaded.turbo_jump_down_ms == 5);
+    CHECK(loaded.turbo_jump_up_ms == 100);
+}
+
+TEST_CASE("config: 身法节奏边界值接受、类型不符保留默认") {
+    TempJson tf("strafe_timing");
+
+    tf.write(R"({
+        "transition_ms": 0,
+        "lurch_down_ms": 100,
+        "lurch_up_ms": 5,
+        "turbo_jump_start_delay_ms": 500,
+        "turbo_jump_down_ms": 100,
+        "turbo_jump_up_ms": 5
+    })");
+    config::AppConfig c;
+    std::string err;
+    REQUIRE(config::load_config(tf.str(), c, err));
+    CHECK(c.transition_ms == 0);
+    CHECK(c.lurch_down_ms == 100);
+    CHECK(c.lurch_up_ms == 5);
+    CHECK(c.turbo_jump_start_delay_ms == 500);
+    CHECK(c.turbo_jump_down_ms == 100);
+    CHECK(c.turbo_jump_up_ms == 5);
+
+    tf.write(R"({
+        "transition_ms": "slow",
+        "lurch_down_ms": null,
+        "lurch_up_ms": "fast",
+        "turbo_jump_start_delay_ms": [],
+        "turbo_jump_down_ms": [],
+        "turbo_jump_up_ms": {}
+    })");
+    REQUIRE(config::load_config(tf.str(), c, err));
+    CHECK(c.transition_ms == defaults().transition_ms);
+    CHECK(c.lurch_down_ms == defaults().lurch_down_ms);
+    CHECK(c.lurch_up_ms == defaults().lurch_up_ms);
+    CHECK(c.turbo_jump_start_delay_ms == defaults().turbo_jump_start_delay_ms);
+    CHECK(c.turbo_jump_down_ms == defaults().turbo_jump_down_ms);
+    CHECK(c.turbo_jump_up_ms == defaults().turbo_jump_up_ms);
 }
 
 TEST_CASE("config: 容忍 UTF-8 BOM") {

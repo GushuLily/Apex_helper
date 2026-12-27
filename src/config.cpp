@@ -83,6 +83,12 @@ json to_json(const AppConfig& c) {
 
     j["strafe_enabled"] = c.strafe_enabled;
     j["strafe_cfg_path"] = c.strafe_cfg_path;
+    j["transition_ms"] = c.transition_ms;
+    j["lurch_down_ms"] = c.lurch_down_ms;
+    j["lurch_up_ms"] = c.lurch_up_ms;
+    j["turbo_jump_start_delay_ms"] = c.turbo_jump_start_delay_ms;
+    j["turbo_jump_down_ms"] = c.turbo_jump_down_ms;
+    j["turbo_jump_up_ms"] = c.turbo_jump_up_ms;
 
     j["output_backend"] = c.output_backend;
     j["kmnet_ip"] = c.kmnet_ip;
@@ -117,6 +123,14 @@ void clamp(AppConfig& c) {
     c.aim_strength = clamp_d(c.aim_strength, 0.05, 1.0, d.aim_strength);
     c.smoothing = clamp_d(c.smoothing, 0.05, 0.95, d.smoothing);
     c.trigger_vk = std::clamp(c.trigger_vk, 0, 254);
+
+    c.transition_ms = std::clamp(c.transition_ms, kTransitionMsMin, kTransitionMsMax);
+    c.lurch_down_ms = std::clamp(c.lurch_down_ms, kLurchMsMin, kLurchMsMax);
+    c.lurch_up_ms = std::clamp(c.lurch_up_ms, kLurchMsMin, kLurchMsMax);
+    c.turbo_jump_start_delay_ms =
+        std::clamp(c.turbo_jump_start_delay_ms, kTurboJumpStartDelayMsMin, kTurboJumpStartDelayMsMax);
+    c.turbo_jump_down_ms = std::clamp(c.turbo_jump_down_ms, kTurboJumpMsMin, kTurboJumpMsMax);
+    c.turbo_jump_up_ms = std::clamp(c.turbo_jump_up_ms, kTurboJumpMsMin, kTurboJumpMsMax);
 
     c.kmnet_port = std::clamp(c.kmnet_port, 1, 65535);
     c.overlay_hotkey_vk = std::clamp(c.overlay_hotkey_vk, 0, 254);
@@ -168,6 +182,13 @@ bool load_config(const std::string& path, AppConfig& out, std::string& err) {
 
     c.strafe_enabled = get_bool(j, "strafe_enabled", c.strafe_enabled);
     c.strafe_cfg_path = get_or(j, "strafe_cfg_path", c.strafe_cfg_path);
+    c.transition_ms = get_or(j, "transition_ms", c.transition_ms);
+    c.lurch_down_ms = get_or(j, "lurch_down_ms", c.lurch_down_ms);
+    c.lurch_up_ms = get_or(j, "lurch_up_ms", c.lurch_up_ms);
+    c.turbo_jump_start_delay_ms =
+        get_or(j, "turbo_jump_start_delay_ms", c.turbo_jump_start_delay_ms);
+    c.turbo_jump_down_ms = get_or(j, "turbo_jump_down_ms", c.turbo_jump_down_ms);
+    c.turbo_jump_up_ms = get_or(j, "turbo_jump_up_ms", c.turbo_jump_up_ms);
 
     c.output_backend = get_or(j, "output_backend", c.output_backend);
     c.kmnet_ip = get_or(j, "kmnet_ip", c.kmnet_ip);

@@ -1,5 +1,6 @@
 #pragma once
-// 身法模块：autoexec.cfg 子集解析 + 物理 WASD/Space → cfg 键输出 + Lurch / Turbo Jump（按住 Space）+ 输出差分。
+// 身法模块：autoexec.cfg 子集解析 + 物理 WASD/Space → cfg 键输出 + 方向切换过渡 +
+// Lurch / Turbo Jump（按住 Space）+ 输出差分。
 //
 // 按键流（关键）：
 //   1) 全局键盘钩子只观察、不拦截：物理按键照常直达游戏；仓库根 autoexec.cfg 里 unbind 了
@@ -11,6 +12,19 @@
 //   3) 方向集合 → 输出键：desired_keys() 取 cfg 中同组绑定的可注入键；无同组时按组贪心拆分覆盖。
 //      只注入「当前没有被物理按住」的输出键（物理按住时游戏已直接收到该键，不重复注入）；
 //      先抬后按、按 VK 升序；后端失败不记账，下一 tick 重试。
+//
+// 方向切换过渡（V1.1，只作用于移动键；JUMP 状态机不参与）：
+//   - 跟踪物理移动方向集合（F/B/L/R，排除 JUMP）。集合变化时取「当前生效移动方向 ∪ 新物理移动方向」
+//     作为过渡输出，持续 transition_ms 后稳定为新物理集合。例：W→A 时先输出 {F}∪{L}={F,L}（cfg 对角键 y），
+//     再稳定为 {L}（k）；W→WA 时并集仍是 WA，因此输出无缝；任意 A→B 组合走同一通用路径。
+//   - 抬起同样触发过渡：{W}→{} 先保持 W 共 transition_ms 再抬起。若在保持期间又按 A，则旧方向按
+//     「当前仍生效集合」计，得到 W∪A=WA，再稳定到 A；这覆盖了先抬 W 再按 A 的手势。
+//   - 过渡中再次变化：立即按「该次变化前的物理移动集合 ∪ 新物理集合」替换过渡目标并从本 tick
+//     重新计时；若此前已完全抬起（物理集合为空、仍处在抬起过渡中），则以上一过渡仍生效的集合衔接。
+//     旧计时作废、不排队多个过渡，也不累积更早的历史方向。全部由集合并集与 desired_keys 处理。
+//   - transition_ms=0：不建立过渡，物理集合直接生效（V1.0 的瞬时切换行为）。
+//   - 协同：过渡计时与 Lurch/Turbo Jump 相位计时相互独立，只改变「移动方向集合」的选择。
+//     Lurch 激活时，过渡集合仍只在按下相位输出移动键；Turbo Jump 的 J 输出只由 JUMP 与自身相位决定。
 //
 // Lurch 与 Turbo Jump（都按住 Space，hold 语义；不是只看按下沿）：
 //   - Lurch：按住 Space 期间，当前移动方向（由物理 WASD 或 cfg 方向键给出）对应的输出键按脉冲循环：
@@ -36,6 +50,7 @@
 //   本控制器注入按下、且不在物理按下表中」的键事件，避免自激循环。
 #include "output.hpp"
 #include "types.hpp"
+#include "config.hpp"
 
 #include <atomic>
 #include <condition_variable>
@@ -90,13 +105,14 @@ std::set<int> desired_keys(const apex::KeyMap& map, const std::set<apex::Directi
 
 struct StrafeOptions {
     bool enabled = true;
+    int transition_ms = config::kTransitionMsDefault;  // 方向切换过渡时长（0 = 关闭，瞬时切换）
     bool lurch_enabled = true;  // 按住 Space 时是否脉冲当前移动方向输出键
-    int lurch_down_ms = 30;     // 每个 Lurch 脉冲的按下时间（ms）
-    int lurch_up_ms = 20;       // 相邻脉冲之间的抬起时间（ms）
+    int lurch_down_ms = config::kLurchDownMsDefault;  // 每个 Lurch 脉冲的按下时间（ms）
+    int lurch_up_ms = config::kLurchUpMsDefault;      // 相邻脉冲之间的抬起时间（ms）
     bool turbo_jump_enabled = true;    // 按住 Space 时是否连发跳跃（legacy Turbo Jump）
-    int turbo_jump_start_delay_ms = 150;  // 按下 Space 后先保持 J 的时间（ms）；之后开始连发
-    int turbo_jump_down_ms = 13;          // 连发时 J 每次按下的时间（ms）
-    int turbo_jump_up_ms = 11;            // 连发时 J 每次抬起的时间（ms）
+    int turbo_jump_start_delay_ms = config::kTurboJumpStartDelayMsDefault;  // 按下 Space 后先保持 J 的时间（ms）
+    int turbo_jump_down_ms = config::kTurboJumpDownMsDefault;  // 连发时 J 每次按下的时间（ms）
+    int turbo_jump_up_ms = config::kTurboJumpUpMsDefault;      // 连发时 J 每次抬起的时间（ms）
     std::string log_path;       // 非空：写输入/Lurch/发射日志（测试默认空 = 不写文件）
 };
 
@@ -109,6 +125,9 @@ struct StrafeSnapshot {
     bool lurch_phase_down = false;         // 脉冲当前相位：true = 按下移动键，false = 抬起移动键
     bool turbo_jump_active = false;        // Space 按住且 Turbo Jump 启用：状态机处于连发模式
     bool turbo_jump_phase_down = false;    // 连发当前相位：true = 按下跳跃键，false = 抬起跳跃键
+    bool transition_active = false;        // 方向集合变化后的过渡计时仍在进行
+    std::set<apex::Direction> transition_directions;       // 过渡中的移动方向并集（from ∪ to；未过渡为空）
+    std::set<apex::Direction> effective_move_directions;   // 当前生效移动方向（不含 JUMP；过渡并集或稳定集合）
 };
 
 // 身法控制器。
@@ -137,8 +156,12 @@ public:
     // 投递一个物理按键事件（非阻塞入队，O(1)）。vk<=0 的事件在 tick 中丢弃。
     void push_event(const apex::KeyEvent& ev);
 
-    // 处理队列中的全部事件 -> 求方向集合 ->（Lurch 相位）-> 求输出键 -> 差分发送。
-    // now_ms 用于 Lurch 脉冲计时（steady_clock 毫秒）。返回本次是否实际发送了按键。
+    // 运行期更新节奏参数（来自 UI / config）；越界值按 AppConfig 的同一组区间钳制，下次 tick 生效。
+    void set_timing(int transition_ms, int lurch_down_ms, int lurch_up_ms,
+                    int turbo_jump_start_delay_ms, int turbo_jump_down_ms, int turbo_jump_up_ms);
+
+    // 处理队列中的全部事件 -> 求方向集合 ->（过渡集合，Lurch/Turbo Jump 相位）-> 求输出键 -> 差分发送。
+    // now_ms 用于过渡、Lurch 与 Turbo Jump 计时（steady_clock 毫秒；三者独立）。返回本次是否实际发送了按键。
     bool tick(std::uint64_t now_ms);
 
     // 工作循环：循环 tick(steady_clock 毫秒) 直到 request_stop()；退出前抬起全部已注入键。
@@ -160,16 +183,23 @@ private:
     mutable std::mutex state_mtx_;
     apex::KeyMap keymap_;
     bool enabled_ = true;
+    int transition_ms_ = config::kTransitionMsDefault;
     bool lurch_enabled_ = true;
-    int lurch_down_ms_ = 30;
-    int lurch_up_ms_ = 20;
+    int lurch_down_ms_ = config::kLurchDownMsDefault;
+    int lurch_up_ms_ = config::kLurchUpMsDefault;
     bool turbo_jump_enabled_ = true;
-    int turbo_jump_start_delay_ms_ = 150;
-    int turbo_jump_down_ms_ = 13;
-    int turbo_jump_up_ms_ = 11;
+    int turbo_jump_start_delay_ms_ = config::kTurboJumpStartDelayMsDefault;
+    int turbo_jump_down_ms_ = config::kTurboJumpDownMsDefault;
+    int turbo_jump_up_ms_ = config::kTurboJumpUpMsDefault;
     std::set<int> held_;             // 当前物理按住的全部 vk
     std::set<int> sent_;             // 已注入按下、尚未抬起的 vk
     std::set<apex::Direction> dirs_; // 最近一次 tick 的生效方向
+    std::set<apex::Direction> raw_move_dirs_;  // 最近一次 tick 的物理移动方向（F/B/L/R，不含 JUMP）
+    bool move_dirs_initialized_ = false;       // 启用后的首个 tick 只建立基准，不启动过渡
+    bool transition_active_ = false;
+    std::set<apex::Direction> transition_from_dirs_;
+    std::set<apex::Direction> transition_to_dirs_;
+    std::uint64_t transition_start_ms_ = 0;
     bool lurch_active_ = false;
     bool lurch_phase_down_ = false;
     std::uint64_t lurch_next_ms_ = 0;

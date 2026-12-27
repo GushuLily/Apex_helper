@@ -67,6 +67,13 @@ apex::KeyEvent E(int vk, bool down, std::uint64_t ts) {
     return ev;
 }
 
+// 旧行为（V1.0 瞬时切换）测试夹具：显式 transition_ms=0，避免默认 50ms 过渡影响既有差分序列断言。
+strafe::StrafeOptions InstantOptions() {
+    strafe::StrafeOptions opts;
+    opts.transition_ms = 0;
+    return opts;
+}
+
 struct KeyCall {
     int vk = 0;
     bool down = false;
@@ -282,7 +289,7 @@ TEST_CASE("strafe: 物理 WASD/Space 内置方向 → cfg 输出键（不依赖�
     REQUIRE(map.dirs_for('W') == nullptr);  // cfg 里 w 已 unbind，方向必须来自内置映射
 
     RecordingBackend be;
-    strafe::StrafeController c(map, &be);
+    strafe::StrafeController c(map, &be, InstantOptions());
 
     c.push_event(E('W', true, 10));
     CHECK(c.tick(10));
@@ -337,7 +344,7 @@ TEST_CASE("strafe: 物理 WASD/Space 内置方向 → cfg 输出键（不依赖�
 
 TEST_CASE("strafe: WASD 组合 → cfg 对角键；Space 与之并集并保持 JUMP") {
     RecordingBackend be;
-    strafe::StrafeController c(strafe::parse_autoexec(kRealAutoexec), &be);
+    strafe::StrafeController c(strafe::parse_autoexec(kRealAutoexec), &be, InstantOptions());
 
     c.push_event(E('W', true, 10));
     CHECK(c.tick(10));  // O+
@@ -369,6 +376,7 @@ TEST_CASE("strafe: WASD 组合 → cfg 对角键；Space 与之并集并保持 J
 
 TEST_CASE("strafe: Lurch 按住 Space 持续脉冲移动键（hold 状态机，非只认边沿）") {
     strafe::StrafeOptions opts;
+    opts.transition_ms = 0;
     opts.lurch_down_ms = 30;
     opts.lurch_up_ms = 20;
     RecordingBackend be;
@@ -410,7 +418,7 @@ TEST_CASE("strafe: Lurch 按住 Space 持续脉冲移动键（hold 状态机，�
     // Turbo Jump（legacy 默认节奏）：只按住 Space 也会连发 J——
     // 先按住 150ms 启动延迟 + 13ms 首个下压（即 163ms 前保持 J），随后 11ms 抬起 / 13ms 按下循环。
     RecordingBackend be3;
-    strafe::StrafeController c3(strafe::parse_autoexec(kRealAutoexec), &be3);
+    strafe::StrafeController c3(strafe::parse_autoexec(kRealAutoexec), &be3, InstantOptions());
     c3.push_event(E(VK_SPACE, true, 0));
     CHECK(c3.tick(0));  // J+；进入启动延迟（150ms + 13ms 后首次抬起）
     CHECK(c3.snapshot().turbo_jump_active);
@@ -440,6 +448,7 @@ TEST_CASE("strafe: Lurch 按住 Space 持续脉冲移动键（hold 状态机，�
 
 TEST_CASE("strafe: Lurch 无移动方向仅保持 JUMP；关闭 Lurch 不脉冲") {
     strafe::StrafeOptions opts;
+    opts.transition_ms = 0;
     opts.lurch_down_ms = 30;
     opts.lurch_up_ms = 20;
     RecordingBackend be;
@@ -470,6 +479,7 @@ TEST_CASE("strafe: Lurch 无移动方向仅保持 JUMP；关闭 Lurch 不脉冲"
 
     // 关闭 Lurch：Space 仍是 JUMP（J 保持），但移动键不再脉冲。
     strafe::StrafeOptions no_lurch;
+    no_lurch.transition_ms = 0;
     no_lurch.lurch_enabled = false;
     no_lurch.lurch_down_ms = 30;
     no_lurch.lurch_up_ms = 20;
@@ -486,6 +496,7 @@ TEST_CASE("strafe: Lurch 无移动方向仅保持 JUMP；关闭 Lurch 不脉冲"
 
     // 关闭 Turbo Jump：Space 按住只保持 J 长按，超过启动延迟也不连发。
     strafe::StrafeOptions no_turbo;
+    no_turbo.transition_ms = 0;
     no_turbo.turbo_jump_enabled = false;
     RecordingBackend be3;
     strafe::StrafeController c3(strafe::parse_autoexec(kRealAutoexec), &be3, no_turbo);
@@ -499,7 +510,7 @@ TEST_CASE("strafe: Lurch 无移动方向仅保持 JUMP；关闭 Lurch 不脉冲"
 
 TEST_CASE("strafe: 差分输出序列（无 SOCD 并集 / 先抬后按 / 物理键不重复发）") {
     RecordingBackend be;
-    strafe::StrafeController c(strafe::parse_autoexec(kRealAutoexec), &be);
+    strafe::StrafeController c(strafe::parse_autoexec(kRealAutoexec), &be, InstantOptions());
 
     // 1) 物理 A(L) -> 输出 K。
     c.push_event(E('A', true, 10));
@@ -558,7 +569,7 @@ TEST_CASE("strafe: 差分输出序列（无 SOCD 并集 / 先抬后按 / 物理�
 
 TEST_CASE("strafe: 注入键被物理按下时让位（不重复发）并释放注入副本") {
     RecordingBackend be;
-    strafe::StrafeController c(strafe::parse_autoexec(kRealAutoexec), &be);
+    strafe::StrafeController c(strafe::parse_autoexec(kRealAutoexec), &be, InstantOptions());
 
     // 物理 O（F）+ 自动重复；输出键 O 物理按住 -> 不注入。
     c.push_event(E('O', true, 10));
@@ -599,7 +610,7 @@ TEST_CASE("strafe: 注入键被物理按下时让位（不重复发）并释放�
 
 TEST_CASE("strafe: set_enabled(false) 立即抬键、禁用期间不输出、重新启用按当前物理状态恢复") {
     RecordingBackend be;
-    strafe::StrafeController c(strafe::parse_autoexec(kRealAutoexec), &be);
+    strafe::StrafeController c(strafe::parse_autoexec(kRealAutoexec), &be, InstantOptions());
 
     c.push_event(E('A', true, 10));
     CHECK(c.tick(10));  // K+
@@ -642,7 +653,7 @@ TEST_CASE("strafe: set_enabled(false) 立即抬键、禁用期间不输出、重
 
 TEST_CASE("strafe: 后端失败不记账并自动重试（按下与抬起）") {
     RecordingBackend be;
-    strafe::StrafeController c(strafe::parse_autoexec(kRealAutoexec), &be);
+    strafe::StrafeController c(strafe::parse_autoexec(kRealAutoexec), &be, InstantOptions());
 
     be.fail_key('Y');
     c.push_event(E('W', true, 10));
@@ -676,7 +687,7 @@ TEST_CASE("strafe: set_keymap 替换映射后下一次 tick 按新映射差分�
     const apex::KeyMap custom = strafe::parse_autoexec(
         "bind \"q\" \"+forward\"\nbind \"e\" \"+moveleft\"\nbind \"r\" \"+forward;+moveleft\"\n");
     RecordingBackend be;
-    strafe::StrafeController c(strafe::parse_autoexec(kRealAutoexec), &be);
+    strafe::StrafeController c(strafe::parse_autoexec(kRealAutoexec), &be, InstantOptions());
 
     c.push_event(E('W', true, 10));
     CHECK(c.tick(10));  // O+
@@ -702,9 +713,367 @@ TEST_CASE("strafe: set_keymap 替换映射后下一次 tick 按新映射差分�
     CHECK(CallText(be.calls()) == "O+ O- Y+ Y- R+ R- Q+ Q-");
 }
 
+TEST_CASE("strafe: 方向切换过渡 W→A 先发射 WA，持续 transition_ms 后稳定 A") {
+    strafe::StrafeOptions opts;
+    opts.transition_ms = 50;
+    RecordingBackend be;
+    strafe::StrafeController c(strafe::parse_autoexec(kRealAutoexec), &be, opts);
+
+    c.push_event(E('W', true, 10));
+    CHECK(c.tick(10));  // O+
+    CHECK_FALSE(c.snapshot().transition_active);
+    CHECK(c.snapshot().effective_move_directions == Dirs({Dir::F}));
+    CHECK(CallText(be.calls()) == "O+");
+
+    // 同一拍抬 W + 按 A：{F}→{L}，先输出并集 {F,L}（cfg 对角键 Y）共 50ms。
+    c.push_event(E('W', false, 20));
+    c.push_event(E('A', true, 20));
+    CHECK(c.tick(20));
+    auto snap = c.snapshot();
+    CHECK(snap.directions == Dirs({Dir::L}));
+    CHECK(snap.transition_active);
+    CHECK(snap.transition_directions == Dirs({Dir::F, Dir::L}));
+    CHECK(snap.effective_move_directions == Dirs({Dir::F, Dir::L}));
+    CHECK(snap.injected_keys == Keys({'Y'}));
+    CHECK(CallText(be.calls()) == "O+ O- Y+");
+
+    CHECK_FALSE(c.tick(69));  // 20+50=70ms 前仍处于过渡，不提前切到纯 A
+    CHECK(c.snapshot().transition_active);
+    CHECK(c.snapshot().injected_keys == Keys({'Y'}));
+
+    CHECK(c.tick(70));  // 过渡结束：Y-、K+，稳定到新方向 A
+    snap = c.snapshot();
+    CHECK_FALSE(snap.transition_active);
+    CHECK(snap.transition_directions.empty());
+    CHECK(snap.effective_move_directions == Dirs({Dir::L}));
+    CHECK(snap.injected_keys == Keys({'K'}));
+    CHECK(CallText(be.calls()) == "O+ O- Y+ Y- K+");
+}
+
+TEST_CASE("strafe: 抬起过渡保持旧方向，先抬 W 再按 A 仍经 WA 过渡") {
+    strafe::StrafeOptions opts;
+    opts.transition_ms = 50;
+
+    // 场景 A：W 抬起 → 空集；旧方向 W 仍保持 transition_ms 再释放（抬起过渡）。
+    {
+        RecordingBackend be;
+        strafe::StrafeController c(strafe::parse_autoexec(kRealAutoexec), &be, opts);
+        c.push_event(E('W', true, 0));
+        CHECK(c.tick(0));  // O+
+
+        c.push_event(E('W', false, 10));
+        CHECK_FALSE(c.tick(10));  // 仍保持 O，不立即发射 O-
+        auto snap = c.snapshot();
+        CHECK(snap.directions.empty());
+        CHECK(snap.transition_active);
+        CHECK(snap.transition_directions == Dirs({Dir::F}));
+        CHECK(snap.effective_move_directions == Dirs({Dir::F}));
+        CHECK(snap.injected_keys == Keys({'O'}));
+
+        CHECK_FALSE(c.tick(59));
+        CHECK(c.snapshot().transition_active);
+        CHECK(c.snapshot().injected_keys == Keys({'O'}));
+
+        CHECK(c.tick(60));  // 10+50=60ms
+        CHECK_FALSE(c.snapshot().transition_active);
+        CHECK(c.snapshot().effective_move_directions.empty());
+        CHECK(c.snapshot().injected_keys.empty());
+        CHECK(CallText(be.calls()) == "O+ O-");
+    }
+
+    // 场景 B：W 已抬起但过渡尚未结束（仍输出 W）时按 A → 以当前生效 W ∪ 新 A 重置为 WA。
+    {
+        RecordingBackend be;
+        strafe::StrafeController c(strafe::parse_autoexec(kRealAutoexec), &be, opts);
+        c.push_event(E('W', true, 0));
+        CHECK(c.tick(0));  // O+
+        c.push_event(E('W', false, 10));
+        CHECK_FALSE(c.tick(10));  // O 保持，过渡 {F} 到 60ms
+
+        c.push_event(E('A', true, 30));
+        CHECK(c.tick(30));  // 当前生效 {F} ∪ 新 {L} → Y
+        auto snap = c.snapshot();
+        CHECK(snap.directions == Dirs({Dir::L}));
+        CHECK(snap.transition_active);
+        CHECK(snap.transition_directions == Dirs({Dir::F, Dir::L}));
+        CHECK(snap.injected_keys == Keys({'Y'}));
+        CHECK(CallText(be.calls()) == "O+ O- Y+");
+
+        CHECK_FALSE(c.tick(79));  // 旧期限 60ms 作废，重置为 30+50=80ms
+        CHECK(c.snapshot().transition_active);
+        CHECK(c.snapshot().injected_keys == Keys({'Y'}));
+        CHECK(c.tick(80));
+        CHECK_FALSE(c.snapshot().transition_active);
+        CHECK(c.snapshot().injected_keys == Keys({'K'}));
+        CHECK(CallText(be.calls()) == "O+ O- Y+ Y- K+");
+    }
+}
+
+TEST_CASE("strafe: transition_ms=0 无过渡，方向集合变化瞬时生效") {
+    strafe::StrafeOptions opts;
+    opts.transition_ms = 0;
+    RecordingBackend be;
+    strafe::StrafeController c(strafe::parse_autoexec(kRealAutoexec), &be, opts);
+
+    c.push_event(E('W', true, 0));
+    CHECK(c.tick(0));  // O+
+    c.push_event(E('W', false, 20));
+    c.push_event(E('A', true, 20));
+    CHECK(c.tick(20));  // 直接 O- K+，完全不发 WA 的 Y
+    auto snap = c.snapshot();
+    CHECK_FALSE(snap.transition_active);
+    CHECK(snap.transition_directions.empty());
+    CHECK(snap.effective_move_directions == Dirs({Dir::L}));
+    CHECK(snap.injected_keys == Keys({'K'}));
+    CHECK(CallText(be.calls()) == "O+ O- K+");
+
+    c.push_event(E('A', false, 30));
+    CHECK(c.tick(30));  // 无过渡地立即抬 K
+    CHECK(c.snapshot().effective_move_directions.empty());
+    CHECK(CallText(be.calls()) == "O+ O- K+ K-");
+}
+
+TEST_CASE("strafe: 过渡期内再次变化重置计时，不叠加旧期限") {
+    strafe::StrafeOptions opts;
+    opts.transition_ms = 50;
+    RecordingBackend be;
+    strafe::StrafeController c(strafe::parse_autoexec(kRealAutoexec), &be, opts);
+
+    c.push_event(E('W', true, 0));
+    CHECK(c.tick(0));  // O+
+    c.push_event(E('W', false, 10));
+    c.push_event(E('A', true, 10));
+    CHECK(c.tick(10));  // W→A：O- Y+，过渡 WA 到 60ms
+    CHECK(CallText(be.calls()) == "O+ O- Y+");
+
+    // 40ms 时改回只按 W：按新变化 A→W 取并集 WA，重新计时到 90ms（不排队、不立即回 W）。
+    c.push_event(E('A', false, 40));
+    c.push_event(E('W', true, 40));
+    CHECK_FALSE(c.tick(40));
+    CHECK(c.snapshot().transition_active);
+    CHECK(c.snapshot().transition_directions == Dirs({Dir::F, Dir::L}));
+    CHECK(c.snapshot().effective_move_directions == Dirs({Dir::F, Dir::L}));
+    CHECK(c.snapshot().injected_keys == Keys({'Y'}));
+
+    CHECK_FALSE(c.tick(70));  // 已过最初 60ms 期限，但重置后的 90ms 未到：仍 WA
+    CHECK(c.snapshot().transition_active);
+    CHECK(c.snapshot().injected_keys == Keys({'Y'}));
+    CHECK_FALSE(c.tick(89));
+    CHECK(c.snapshot().transition_active);
+
+    CHECK(c.tick(90));  // 40+50=90ms 才稳定到 W（O）
+    CHECK_FALSE(c.snapshot().transition_active);
+    CHECK(c.snapshot().effective_move_directions == Dirs({Dir::F}));
+    CHECK(c.snapshot().injected_keys == Keys({'O'}));
+    CHECK(CallText(be.calls()) == "O+ O- Y+ Y- O+");
+}
+
+TEST_CASE("strafe: 过渡中再次换向按最新变化计算，不累积更早方向") {
+    strafe::StrafeOptions opts;
+    opts.transition_ms = 50;
+    RecordingBackend be;
+    strafe::StrafeController c(strafe::parse_autoexec(kRealAutoexec), &be, opts);
+
+    c.push_event(E('W', true, 0));
+    CHECK(c.tick(0));  // O+
+    c.push_event(E('W', false, 10));
+    c.push_event(E('A', true, 10));
+    CHECK(c.tick(10));  // W→A 过渡：O- Y+，过渡集合 {F,L} 到 60ms
+    CHECK(CallText(be.calls()) == "O+ O- Y+");
+
+    // 30ms 时 A→D：只按最新变化 {L}∪{R}={L,R}，不残留更早的 W（否则会变 W+A+D 并继续输出 U）。
+    c.push_event(E('A', false, 30));
+    c.push_event(E('D', true, 30));
+    CHECK(c.tick(30));
+    auto snap = c.snapshot();
+    CHECK(snap.transition_active);
+    CHECK(snap.transition_directions == Dirs({Dir::L, Dir::R}));
+    CHECK(snap.effective_move_directions == Dirs({Dir::L, Dir::R}));
+    CHECK(snap.injected_keys == Keys({'K', 'L'}));
+    CHECK(CallText(be.calls()) == "O+ O- Y+ Y- K+ L+");
+
+    CHECK_FALSE(c.tick(79));  // 旧期限 60ms 作废，重置到 30+50=80ms
+    CHECK(c.snapshot().transition_active);
+    CHECK(c.snapshot().injected_keys == Keys({'K', 'L'}));
+    CHECK(c.tick(80));  // 稳定到新方向 D（R）→ L，抬起 K
+    CHECK_FALSE(c.snapshot().transition_active);
+    CHECK(c.snapshot().effective_move_directions == Dirs({Dir::R}));
+    CHECK(c.snapshot().injected_keys == Keys({'L'}));
+    CHECK(CallText(be.calls()) == "O+ O- Y+ Y- K+ L+ K-");
+}
+
+TEST_CASE("strafe: 通用过渡覆盖 A→D 与多键组合变化（非特例硬编码）") {
+    strafe::StrafeOptions opts;
+    opts.transition_ms = 50;
+
+    // A→D：{L}∪{R}={L,R}，cfg 无同组键 → 贪心 K+L；过渡后稳定 {R}→L。
+    {
+        RecordingBackend be;
+        strafe::StrafeController c(strafe::parse_autoexec(kRealAutoexec), &be, opts);
+        c.push_event(E('A', true, 0));
+        CHECK(c.tick(0));  // K+
+        c.push_event(E('A', false, 10));
+        c.push_event(E('D', true, 10));
+        CHECK(c.tick(10));  // 过渡 {L,R} → K 保持、补按 L
+        CHECK(c.snapshot().transition_active);
+        CHECK(c.snapshot().transition_directions == Dirs({Dir::L, Dir::R}));
+        CHECK(c.snapshot().injected_keys == Keys({'K', 'L'}));
+        CHECK(CallText(be.calls()) == "K+ L+");
+
+        CHECK_FALSE(c.tick(59));
+        CHECK(c.snapshot().transition_active);
+        CHECK(c.tick(60));  // 稳定 A→D 后的 D（R）：K-，L 保持
+        CHECK_FALSE(c.snapshot().transition_active);
+        CHECK(c.snapshot().effective_move_directions == Dirs({Dir::R}));
+        CHECK(c.snapshot().injected_keys == Keys({'L'}));
+        CHECK(CallText(be.calls()) == "K+ L+ K-");
+    }
+
+    // 多键组合：W+A（{F,L}→Y）早已稳定；只抬 W → {L}，仍先保持 {F,L} 共 50ms 再切到 K。
+    {
+        RecordingBackend be;
+        strafe::StrafeController c(strafe::parse_autoexec(kRealAutoexec), &be, opts);
+        c.push_event(E('W', true, 0));
+        c.push_event(E('A', true, 0));
+        CHECK(c.tick(0));  // 首拍建立 {F,L} 基准，直接 Y+
+        CHECK(CallText(be.calls()) == "Y+");
+        CHECK_FALSE(c.snapshot().transition_active);
+        CHECK_FALSE(c.tick(60));  // 稳定 {F,L}
+
+        c.push_event(E('W', false, 70));
+        CHECK_FALSE(c.tick(70));  // 仍 Y，进入 {F,L}→{F,L}∪{L} 的保持过渡
+        CHECK(c.snapshot().transition_active);
+        CHECK(c.snapshot().transition_directions == Dirs({Dir::F, Dir::L}));
+        CHECK(c.snapshot().effective_move_directions == Dirs({Dir::F, Dir::L}));
+        CHECK(c.snapshot().injected_keys == Keys({'Y'}));
+        CHECK_FALSE(c.tick(119));
+        CHECK(c.tick(120));  // 70+50=120ms 稳定到 {L} → K
+        CHECK_FALSE(c.snapshot().transition_active);
+        CHECK(c.snapshot().effective_move_directions == Dirs({Dir::L}));
+        CHECK(CallText(be.calls()) == "Y+ Y- K+");
+    }
+}
+
+TEST_CASE("strafe: 过渡与 Lurch 协同：Lurch 抬起相位不输出，按下相位按过渡集合输出") {
+    strafe::StrafeOptions opts;
+    opts.transition_ms = 50;
+    opts.lurch_down_ms = 30;
+    opts.lurch_up_ms = 20;
+    RecordingBackend be;
+    strafe::StrafeController c(strafe::parse_autoexec(kRealAutoexec), &be, opts);
+
+    c.push_event(E('W', true, 0));
+    CHECK(c.tick(0));  // O+
+    c.push_event(E(VK_SPACE, true, 10));
+    CHECK(c.tick(10));  // Lurch 按下相位 + Turbo Jump 首拍：J+，O 保持
+    CHECK(c.snapshot().lurch_active);
+    CHECK(c.snapshot().lurch_phase_down);
+    CHECK(c.snapshot().turbo_jump_active);
+    CHECK(c.snapshot().injected_keys == Keys({'O', 'J'}));
+
+    CHECK(c.tick(40));  // Lurch 转抬起相位：O-，J 保持；过渡尚未涉及
+    CHECK_FALSE(c.snapshot().lurch_phase_down);
+    CHECK(c.snapshot().injected_keys == Keys({'J'}));
+
+    // Lurch 抬起相位中 W→A：过渡集合 {F,L}→Y，但此时不输出移动键；J 状态机不受影响。
+    c.push_event(E('W', false, 45));
+    c.push_event(E('A', true, 45));
+    CHECK_FALSE(c.tick(45));
+    CHECK(c.snapshot().transition_active);
+    CHECK(c.snapshot().transition_directions == Dirs({Dir::F, Dir::L}));
+    CHECK(c.snapshot().directions == Dirs({Dir::L, Dir::JUMP}));
+    CHECK(c.snapshot().injected_keys == Keys({'J'}));
+    CHECK(c.snapshot().turbo_jump_active);
+    CHECK(c.snapshot().turbo_jump_phase_down);
+
+    CHECK(c.tick(60));  // Lurch 回到按下相位：按当前过渡集合 WA 输出 Y+，J 保持
+    CHECK(c.snapshot().lurch_phase_down);
+    CHECK(c.snapshot().injected_keys == Keys({'Y', 'J'}));
+    CHECK(c.snapshot().turbo_jump_phase_down);
+
+    CHECK(c.tick(90));  // Lurch 再抬起：Y-，J 仍保持
+    CHECK_FALSE(c.snapshot().lurch_phase_down);
+    CHECK(c.snapshot().injected_keys == Keys({'J'}));
+
+    CHECK_FALSE(c.tick(95));  // 45+50=95ms：过渡结束，但当前仍是 Lurch 抬起相位 → 不输出 A
+    CHECK_FALSE(c.snapshot().transition_active);
+    CHECK(c.snapshot().effective_move_directions == Dirs({Dir::L}));
+    CHECK(c.snapshot().injected_keys == Keys({'J'}));
+
+    CHECK(c.tick(110));  // Lurch 按下相位：稳定新方向 A → K+；J 保持
+    CHECK(c.snapshot().lurch_phase_down);
+    CHECK(c.snapshot().injected_keys == Keys({'K', 'J'}));
+    CHECK(CallText(be.calls()) == "O+ J+ O- Y+ Y- K+");
+}
+
+TEST_CASE("strafe: 过渡与 Turbo Jump 并行：J 相位按自身节奏连发，移动集合独立切换") {
+    strafe::StrafeOptions opts;
+    opts.transition_ms = 50;
+    opts.lurch_enabled = false;  // 隔离 Turbo Jump，避免 Lurch 脉冲影响移动键断言
+    RecordingBackend be;
+    strafe::StrafeController c(strafe::parse_autoexec(kRealAutoexec), &be, opts);
+
+    c.push_event(E('W', true, 0));
+    CHECK(c.tick(0));  // O+
+    c.push_event(E('W', false, 10));
+    c.push_event(E('A', true, 10));
+    CHECK(c.tick(10));  // W→A 过渡 WA：O- Y+
+    CHECK(CallText(be.calls()) == "O+ O- Y+");
+
+    c.push_event(E(VK_SPACE, true, 20));
+    CHECK(c.tick(20));  // Space 仅触发 JUMP：Y 保持，J+；不重置移动过渡
+    CHECK(c.snapshot().transition_active);
+    CHECK(c.snapshot().transition_directions == Dirs({Dir::F, Dir::L}));
+    CHECK(c.snapshot().turbo_jump_active);
+    CHECK(c.snapshot().turbo_jump_phase_down);
+    CHECK(c.snapshot().injected_keys == Keys({'Y', 'J'}));
+    CHECK(CallText(be.calls()) == "O+ O- Y+ J+");
+
+    CHECK(c.tick(60));  // 移动过渡结束：Y- K+（A），J 保持按下；J 计时不受过渡影响
+    CHECK_FALSE(c.snapshot().transition_active);
+    CHECK(c.snapshot().effective_move_directions == Dirs({Dir::L}));
+    CHECK(c.snapshot().injected_keys == Keys({'K', 'J'}));
+    CHECK(c.snapshot().turbo_jump_phase_down);
+    CHECK(CallText(be.calls()) == "O+ O- Y+ J+ Y- K+");
+
+    CHECK(c.tick(183));  // 20+150+13=183ms：Turbo Jump 首次抬起 J（11ms 抬起相位）；移动 K 保持
+    CHECK_FALSE(c.snapshot().turbo_jump_phase_down);
+    CHECK(c.snapshot().injected_keys == Keys({'K'}));
+    CHECK_FALSE(c.snapshot().transition_active);
+    CHECK(CallText(be.calls()) == "O+ O- Y+ J+ Y- K+ J-");
+
+    CHECK(c.tick(194));  // 183+11=194ms：J 再按下
+    CHECK(c.snapshot().turbo_jump_phase_down);
+    CHECK(c.snapshot().injected_keys == Keys({'K', 'J'}));
+    CHECK(CallText(be.calls()) == "O+ O- Y+ J+ Y- K+ J- J+");
+
+    CHECK(c.tick(207));  // 194+13=207ms：J 再抬起；移动始终为稳定的 A（K）
+    CHECK_FALSE(c.snapshot().turbo_jump_phase_down);
+    CHECK(c.snapshot().injected_keys == Keys({'K'}));
+    CHECK(CallText(be.calls()) == "O+ O- Y+ J+ Y- K+ J- J+ J-");
+}
+
+TEST_CASE("strafe: set_timing(transition_ms=0) 立即结束进行中的过渡") {
+    strafe::StrafeOptions opts;
+    opts.transition_ms = 50;
+    RecordingBackend be;
+    strafe::StrafeController c(strafe::parse_autoexec(kRealAutoexec), &be, opts);
+
+    c.push_event(E('W', true, 0));
+    CHECK(c.tick(0));  // O+
+    c.push_event(E('W', false, 10));
+    c.push_event(E('A', true, 10));
+    CHECK(c.tick(10));  // 过渡 WA：O- Y+
+    c.set_timing(0, 30, 20, 150, 13, 11);
+    CHECK(c.tick(11));  // 下一次 tick 直接按新配置（0ms）稳定到 A：Y- K+
+    CHECK_FALSE(c.snapshot().transition_active);
+    CHECK(c.snapshot().effective_move_directions == Dirs({Dir::L}));
+    CHECK(CallText(be.calls()) == "O+ O- Y+ Y- K+");
+}
+
 TEST_CASE("strafe: run()/request_stop() 后台循环发送差分并在退出时抬起全部注入键") {
     RecordingBackend be;
-    strafe::StrafeController c(strafe::parse_autoexec(kRealAutoexec), &be);
+    strafe::StrafeController c(strafe::parse_autoexec(kRealAutoexec), &be, InstantOptions());
     std::thread worker([&c]() { c.run(); });
 
     c.push_event(E('W', true, 10));

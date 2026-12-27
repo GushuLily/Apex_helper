@@ -598,6 +598,7 @@ struct Engine::Impl {
             s.strafe_enabled = snap.enabled;
             s.strafe_directions = snap.directions;
             s.strafe_injected_keys = snap.injected_keys;
+            s.strafe_transition_active = snap.transition_active;
             s.strafe_lurch_active = snap.lurch_active;
             s.strafe_lurch_phase_down = snap.lurch_phase_down;
             s.strafe_turbo_jump_active = snap.turbo_jump_active;
@@ -655,6 +656,9 @@ struct Engine::Impl {
             }
             if (controller) {
                 controller->set_enabled(c.strafe_enabled);
+                controller->set_timing(c.transition_ms, c.lurch_down_ms, c.lurch_up_ms,
+                                       c.turbo_jump_start_delay_ms, c.turbo_jump_down_ms,
+                                       c.turbo_jump_up_ms);
             }
             publish_strafe_status();
             Sleep(1);
@@ -1194,6 +1198,7 @@ struct Engine::Impl {
             s.trigger_down = false;
             s.strafe_directions.clear();
             s.strafe_injected_keys.clear();
+            s.strafe_transition_active = false;
             s.strafe_lurch_active = false;
             s.strafe_lurch_phase_down = false;
             s.strafe_turbo_jump_active = false;
@@ -1246,6 +1251,12 @@ bool Engine::start(const config::AppConfig& initial_config, std::string* err) {
         d.applied_strafe_cfg_path = cfgp->strafe_cfg_path;
         strafe::StrafeOptions strafe_opts;
         strafe_opts.enabled = cfgp->strafe_enabled;
+        strafe_opts.transition_ms = cfgp->transition_ms;
+        strafe_opts.lurch_down_ms = cfgp->lurch_down_ms;
+        strafe_opts.lurch_up_ms = cfgp->lurch_up_ms;
+        strafe_opts.turbo_jump_start_delay_ms = cfgp->turbo_jump_start_delay_ms;
+        strafe_opts.turbo_jump_down_ms = cfgp->turbo_jump_down_ms;
+        strafe_opts.turbo_jump_up_ms = cfgp->turbo_jump_up_ms;
         strafe_opts.log_path = strafe_emit_log_path();
         d.controller = std::make_unique<strafe::StrafeController>(km, &d.router, strafe_opts);
         d.update_status([&](Status& s) {
@@ -1254,6 +1265,7 @@ bool Engine::start(const config::AppConfig& initial_config, std::string* err) {
             s.strafe_enabled = cfgp->strafe_enabled;
             s.strafe_directions.clear();
             s.strafe_injected_keys.clear();
+            s.strafe_transition_active = false;
             s.strafe_lurch_active = false;
             s.strafe_lurch_phase_down = false;
             s.strafe_turbo_jump_active = false;

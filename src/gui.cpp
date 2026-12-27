@@ -881,6 +881,64 @@ bool draw_tab_strafe(OverlayApp& app, const engine::Status& st) {
     if (!st.strafe_error.empty()) ImGui::TextWrapped("%s", st.strafe_error.c_str());
     ImGui::TextDisabled("仅重映射 autoexec.cfg 中的 bind/unbind；combos 与 MWHEEL 键保留显示但不可注入");
 
+    ImGui::Spacing();
+    if (ImGui::CollapsingHeader(
+            format("高级：过渡 %dms · Lurch %d/%dms · TJ %d/%dms###strafe_advanced",
+                   c.transition_ms, c.lurch_down_ms, c.lurch_up_ms, c.turbo_jump_down_ms,
+                   c.turbo_jump_up_ms)
+                .c_str())) {
+        ImGui::TextDisabled("方向集合变化时先输出「旧 ∪ 新」过渡方向，持续 transition_ms 后稳定到新集合；");
+        ImGui::TextDisabled("0 = 关闭（瞬时切换）。只影响移动键，JUMP / Turbo Jump 节奏独立。");
+        changed |= ImGui::SliderInt("方向过渡 transition_ms", &c.transition_ms,
+                                    config::kTransitionMsMin, config::kTransitionMsMax, "%d ms");
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("0–200 ms，默认 50 ms。W→A 先输出 WA（cfg 对角键）再稳定到 A；\n"
+                              "抬起同样过渡；过渡中再次变化会立即重置计时，不排队。");
+        }
+        ImGui::Spacing();
+        ImGui::TextDisabled("Lurch：所有方向共用同一节奏，切换方向不重置 Space 脉冲相位。");
+        changed |= ImGui::SliderInt("Lurch 按下 lurch_down_ms", &c.lurch_down_ms,
+                                    config::kLurchMsMin, config::kLurchMsMax, "%d ms");
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("5–100 ms，默认 30 ms。按住 Space 时移动键的按下时长。");
+        }
+        changed |= ImGui::SliderInt("Lurch 抬起 lurch_up_ms", &c.lurch_up_ms,
+                                    config::kLurchMsMin, config::kLurchMsMax, "%d ms");
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("5–100 ms，默认 20 ms。相邻两次 Lurch 移动脉冲之间的抬起时长。");
+        }
+        ImGui::Spacing();
+        ImGui::TextDisabled("Turbo Jump：按住 Space 时 J 的连发节奏（过渡变化不会打断 J 状态机）。");
+        changed |= ImGui::SliderInt("TJ 按下 turbo_jump_down_ms", &c.turbo_jump_down_ms,
+                                    config::kTurboJumpMsMin, config::kTurboJumpMsMax, "%d ms");
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("5–100 ms，默认 13 ms。连发时 J 每次按下的时长。");
+        }
+        changed |= ImGui::SliderInt("TJ 抬起 turbo_jump_up_ms", &c.turbo_jump_up_ms,
+                                    config::kTurboJumpMsMin, config::kTurboJumpMsMax, "%d ms");
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("5–100 ms，默认 11 ms。连发时 J 每次抬起的时长。");
+        }
+        changed |= ImGui::SliderInt("TJ 启动 delay", &c.turbo_jump_start_delay_ms,
+                                    config::kTurboJumpStartDelayMsMin,
+                                    config::kTurboJumpStartDelayMsMax, "%d ms");
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("50–500 ms，默认 150 ms（turbo_jump_start_delay_ms）：\n"
+                              "按下 Space 后先保持 J 的时间，保证轻点也是一次完整跳跃。");
+        }
+        if (ImGui::SmallButton("恢复默认节奏")) {
+            c.transition_ms = config::kTransitionMsDefault;
+            c.lurch_down_ms = config::kLurchDownMsDefault;
+            c.lurch_up_ms = config::kLurchUpMsDefault;
+            c.turbo_jump_down_ms = config::kTurboJumpDownMsDefault;
+            c.turbo_jump_up_ms = config::kTurboJumpUpMsDefault;
+            c.turbo_jump_start_delay_ms = config::kTurboJumpStartDelayMsDefault;
+            changed = true;
+        }
+        ImGui::SameLine();
+        ImGui::TextDisabled("50 / 30·20 / 13·11 / 启动 150 ms");
+    }
+
     ImGui::SeparatorText("键位 → 方向映射表");
     const apex::KeyMap km = app.engine->keymap();
     if (km.vk_to_dirs.empty()) {
@@ -1077,14 +1135,20 @@ bool draw_tab_status(OverlayApp& app, const engine::Status& st) {
             if (st.strafe_turbo_jump_active) {
                 jump_auto = st.strafe_turbo_jump_phase_down ? "J 按下" : "J 抬起";
             }
-            // 固定 2 行：方向/注入键/Lurch/Turbo Jump 状态变化都不改变行高。
+            const char* transition = st.strafe_transition_active ? "过渡中" : "稳定";
+            // 固定 4 行：参数摘要、方向/注入键、Lurch/Turbo Jump 状态变化都不改变行高。
             kv_lines("身法",
-                     format("%s · 方向 %s · 注入键 %s\nLurch %s · 连发jump %s · 钩子 %s",
+                     format("%s · 方向 %s · 注入键 %s · %s\n"
+                            "过渡 %dms · Lurch %d/%dms\n"
+                            "TJ %d/%dms · 启动 %dms · 钩子 %s\n"
+                            "Lurch %s · 连发jump %s",
                             st.strafe_enabled ? "启用" : "关闭",
                             dirs.empty() ? "—" : dirs.c_str(),
-                            keys.empty() ? "—" : keys.c_str(), lurch, jump_auto,
-                            st.hook_active ? "已安装" : "未安装"),
-                     2);
+                            keys.empty() ? "—" : keys.c_str(), transition, c.transition_ms,
+                            c.lurch_down_ms, c.lurch_up_ms, c.turbo_jump_down_ms,
+                            c.turbo_jump_up_ms, c.turbo_jump_start_delay_ms,
+                            st.hook_active ? "已安装" : "未安装", lurch, jump_auto),
+                     4);
         }
         if (!st.strafe_error.empty()) kv("身法信息", st.strafe_error);
         kv("输出后端", format("%s · %s", st.backend_kind.empty() ? "—" : st.backend_kind.c_str(),
