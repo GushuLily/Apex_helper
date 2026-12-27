@@ -1,0 +1,247 @@
+#include "config.hpp"
+#include "types.hpp"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <exception>
+#include <filesystem>
+#include <fstream>
+#include <initializer_list>
+#include <sstream>
+#include <string>
+
+#include <windows.h>
+
+namespace config {
+namespace {
+
+using json = nlohmann::json;
+
+// UTF-8 std::string <-> std::filesystem::path（Windows 下 path 原生为 UTF-16，避免 ANSI 代码页丢字）。
+std::filesystem::path u8_path(const std::string& s) {
+    return std::filesystem::path(std::u8string(s.begin(), s.end()));
+}
+
+std::string to_u8(const std::filesystem::path& p) {
+    const std::u8string u = p.u8string();
+    return std::string(u.begin(), u.end());
+}
+
+// 缺字段 / null / 类型不符 -> 默认值（类型不符不视为致命错误）。
+template <typename T>
+T get_or(const json& j, const char* key, const T& def) {
+    const auto it = j.find(key);
+    if (it == j.end() || it->is_null()) return def;
+    try {
+        return it->get<T>();
+    } catch (...) {
+        return def;
+    }
+}
+
+// 布尔字段兼容 JSON true/false 与 0/1。
+bool get_bool(const json& j, const char* key, bool def) {
+    const auto it = j.find(key);
+    if (it == j.end() || it->is_null()) return def;
+    try {
+        if (it->is_boolean()) return it->get<bool>();
+        if (it->is_number_integer()) return it->get<long long>() != 0;
+    } catch (...) {
+    }
+    return def;
+}
+
+// 非有限浮点（NaN/Inf，不能从标准 JSON 解析，但 clamp 可能被直接调用）回退默认值。
+double clamp_d(double v, double lo, double hi, double def) noexcept {
+    if (!std::isfinite(v)) return def;
+    return std::clamp(v, lo, hi);
+}
+
+void valid_enum(std::string& s, std::initializer_list<const char*> allowed,
+                const std::string& def) {
+    for (const char* a : allowed) {
+        if (s == a) return;
+    }
+    s = def;
+}
+
+json to_json(const AppConfig& c) {
+    json j;
+    j["model_path"] = c.model_path;
+    j["input_255"] = c.input_255;
+    j["provider"] = c.provider;
+    j["dml_device_id"] = c.dml_device_id;
+    j["conf_threshold"] = c.conf_threshold;
+
+    j["fov_radius_px"] = c.fov_radius_px;
+    j["aim_strength"] = c.aim_strength;
+    j["smoothing"] = c.smoothing;
+    j["trigger_vk"] = c.trigger_vk;
+    j["bone_preference"] = c.bone_preference;
+
+    j["strafe_enabled"] = c.strafe_enabled;
+    j["strafe_cfg_path"] = c.strafe_cfg_path;
+
+    j["output_backend"] = c.output_backend;
+    j["kmnet_ip"] = c.kmnet_ip;
+    j["kmnet_port"] = c.kmnet_port;
+    j["kmnet_mac"] = c.kmnet_mac;
+
+    j["overlay_hotkey_vk"] = c.overlay_hotkey_vk;
+    j["ui_scale"] = c.ui_scale;
+    return j;
+}
+
+}  // namespace
+
+AppConfig default_config() { return AppConfig{}; }
+
+void clamp(AppConfig& c) {
+    const AppConfig d{};
+
+    valid_enum(c.provider, {"auto", "directml", "cpu"}, d.provider);
+    valid_enum(c.bone_preference, {"head", "chest"}, d.bone_preference);
+    valid_enum(c.output_backend, {"kmnet", "sendinput"}, d.output_backend);
+
+    if (c.model_path.empty()) c.model_path = d.model_path;
+    if (c.strafe_cfg_path.empty()) c.strafe_cfg_path = d.strafe_cfg_path;
+    if (c.kmnet_ip.empty()) c.kmnet_ip = d.kmnet_ip;
+    if (c.kmnet_mac.empty()) c.kmnet_mac = d.kmnet_mac;
+
+    c.dml_device_id = std::clamp(c.dml_device_id, 0, 16);
+    c.conf_threshold = clamp_d(c.conf_threshold, 0.01, 0.99, d.conf_threshold);
+
+    c.fov_radius_px = clamp_d(c.fov_radius_px, apex::kAimFovMinPx, apex::kAimFovMaxPx, d.fov_radius_px);
+    c.aim_strength = clamp_d(c.aim_strength, 0.05, 1.0, d.aim_strength);
+    c.smoothing = clamp_d(c.smoothing, 0.05, 0.95, d.smoothing);
+    c.trigger_vk = std::clamp(c.trigger_vk, 0, 254);
+
+    c.kmnet_port = std::clamp(c.kmnet_port, 1, 65535);
+    c.overlay_hotkey_vk = std::clamp(c.overlay_hotkey_vk, 0, 254);
+    c.ui_scale = clamp_d(c.ui_scale, 0.5, 3.0, d.ui_scale);
+}
+
+bool load_config(const std::string& path, AppConfig& out, std::string& err) {
+    err.clear();
+    out = AppConfig{};  // 任何失败路径都回退默认值
+
+    std::ifstream f(u8_path(path), std::ios::binary);
+    if (!f) {
+        err = "cannot open config: " + path;
+        return false;
+    }
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    std::string text = ss.str();
+
+    // 容忍 UTF-8 BOM。
+    if (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF &&
+        static_cast<unsigned char>(text[1]) == 0xBB &&
+        static_cast<unsigned char>(text[2]) == 0xBF) {
+        text.erase(0, 3);
+    }
+
+    const json j = json::parse(text, nullptr, /*allow_exceptions=*/false);
+    if (j.is_discarded()) {
+        err = "invalid JSON in config: " + path;
+        return false;
+    }
+    if (!j.is_object()) {
+        err = "config root is not a JSON object: " + path;
+        return false;
+    }
+
+    AppConfig c;  // 缺失字段保留默认值
+    c.model_path = get_or(j, "model_path", c.model_path);
+    c.input_255 = get_bool(j, "input_255", c.input_255);
+    c.provider = get_or(j, "provider", c.provider);
+    c.dml_device_id = get_or(j, "dml_device_id", c.dml_device_id);
+    c.conf_threshold = get_or(j, "conf_threshold", c.conf_threshold);
+
+    c.fov_radius_px = get_or(j, "fov_radius_px", c.fov_radius_px);
+    c.aim_strength = get_or(j, "aim_strength", c.aim_strength);
+    c.smoothing = get_or(j, "smoothing", c.smoothing);
+    c.trigger_vk = get_or(j, "trigger_vk", c.trigger_vk);
+    c.bone_preference = get_or(j, "bone_preference", c.bone_preference);
+
+    c.strafe_enabled = get_bool(j, "strafe_enabled", c.strafe_enabled);
+    c.strafe_cfg_path = get_or(j, "strafe_cfg_path", c.strafe_cfg_path);
+
+    c.output_backend = get_or(j, "output_backend", c.output_backend);
+    c.kmnet_ip = get_or(j, "kmnet_ip", c.kmnet_ip);
+    c.kmnet_port = get_or(j, "kmnet_port", c.kmnet_port);
+    c.kmnet_mac = get_or(j, "kmnet_mac", c.kmnet_mac);
+
+    c.overlay_hotkey_vk = get_or(j, "overlay_hotkey_vk", c.overlay_hotkey_vk);
+    c.ui_scale = get_or(j, "ui_scale", c.ui_scale);
+
+    clamp(c);
+    out = c;
+    return true;
+}
+
+bool save_config(const std::string& path, const AppConfig& cfg, std::string& err) {
+    err.clear();
+    AppConfig sanitized = cfg;
+    clamp(sanitized);
+
+    std::string text;
+    try {
+        text = to_json(sanitized).dump(2);
+    } catch (const std::exception& e) {
+        err = std::string("failed to serialize config: ") + e.what();
+        return false;
+    }
+    text.push_back('\n');
+
+    std::ofstream f(u8_path(path), std::ios::binary | std::ios::trunc);
+    if (!f) {
+        err = "cannot write config: " + path;
+        return false;
+    }
+    f << text;
+    f.flush();
+    if (!f) {
+        err = "failed to write config: " + path;
+        return false;
+    }
+    return true;
+}
+
+std::string exe_dir() {
+    std::wstring buf(260, L'\0');
+    for (;;) {
+        const DWORD n = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+        if (n == 0) return ".";
+        if (n < buf.size() || buf.size() >= 32768) {
+            buf.resize(n);
+            break;
+        }
+        buf.resize(buf.size() * 2);
+    }
+    const std::filesystem::path p(buf);
+    if (p.parent_path().empty()) return ".";
+    return to_u8(p.parent_path());
+}
+
+std::string config_path() { return resolve_path(exe_dir(), "config.json"); }
+
+bool load_app_config(AppConfig& out, std::string& err) {
+    return load_config(config_path(), out, err);
+}
+
+bool save_app_config(const AppConfig& cfg, std::string& err) {
+    return save_config(config_path(), cfg, err);
+}
+
+std::string resolve_path(const std::string& base_dir, const std::string& p) {
+    if (p.empty()) return p;
+    const std::filesystem::path pp = u8_path(p);
+    if (pp.is_absolute()) return p;
+    if (base_dir.empty()) return p;
+    return to_u8(u8_path(base_dir) / pp);
+}
+
+}  // namespace config

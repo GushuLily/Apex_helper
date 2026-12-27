@@ -1,0 +1,1337 @@
+#include "engine.hpp"
+
+#include "aim.hpp"
+#include "capture.hpp"
+#include "capture_feed.hpp"
+#include "hook.hpp"
+#include "inference.hpp"
+#include "output.hpp"
+#include "strafe.hpp"
+
+#include <windows.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <ctime>
+#include <exception>
+#include <filesystem>
+#include <memory>
+#include <map>
+#include <mutex>
+#include <set>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace engine {
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+inline double ms_between(Clock::time_point a, Clock::time_point b) {
+    return std::chrono::duration<double, std::milli>(b - a).count();
+}
+
+#if defined(_DEBUG) || defined(DEBUG)
+constexpr const char* kBuildMode = "debug";
+#else
+constexpr const char* kBuildMode = "release";
+#endif
+
+// 瞄准/检测内部固定策略（不再暴露为滑块）：
+//   NMS IoU 固定 0.45；目标类别优先级固定 0=敌人 → 2=倒地（队友 1 / 装置 3 不参与选靶）。
+constexpr float kAimNmsIou = 0.45f;
+const std::vector<int> kTargetClassPriority{0, 2};
+
+void reset_aim_fields(Status& s) {
+    s.detection_count = 0;
+    s.target_valid = false;
+    s.target_cx = 0.0f;
+    s.target_cy = 0.0f;
+    s.target_aim_x = 0.0f;
+    s.target_aim_y = 0.0f;
+    s.target_distance = 0.0f;
+    s.target_strength = 0.0f;
+    s.target_score = 0.0f;
+    s.target_head = true;
+    s.target_class_id = -1;
+    s.target_class_name.clear();
+    s.target_magnetic = 0.0f;
+    s.aim_candidates = 0;
+    s.aim_magnetic = false;
+    s.detection_class_summary.clear();
+    s.delta_dx = 0.0f;
+    s.delta_dy = 0.0f;
+    s.sent_dx = 0;
+    s.sent_dy = 0;
+    s.output_ok = false;
+    // 推理管线窗口数据同样作废（模型未就绪 / 无窗口 / 停止）。
+    s.ai_fps = 0.0;
+    s.ai_fps_stable = 0.0;
+    s.ai_frames = 0;
+    s.ai_model_size = 0;
+    s.ai_interval_ms = 0.0;
+    s.ai_acquire_ms = 0.0;
+    s.ai_preprocess_ms = 0.0;
+    s.ai_run_ms = 0.0;
+    s.ai_decode_ms = 0.0;
+    s.ai_post_ms = 0.0;
+    s.ai_aim_ms = 0.0;
+    s.ai_wait_ms = 0.0;
+    s.ai_other_ms = 0.0;
+    s.ai_capture_dropped = 0;
+}
+
+// 模型内嵌类别表 -> 展示字符串（如 "0=敌人 · 1=队友 · 2=倒地 · 3=装置"）。
+std::string model_classes_text(const apex::Detector& det) {
+    std::string out;
+    for (const auto& [id, name] : det.class_names()) {
+        if (!out.empty()) out += " · ";
+        out += std::to_string(id) + "=" + name;
+    }
+    return out;
+}
+
+// 类别 id -> 展示名（metadata 无名称时回退 "类别#id"）。
+std::string class_label(const apex::Detector& det, int id) {
+    const std::string name = det.class_name(id);
+    return name.empty() ? ("类别#" + std::to_string(id)) : name;
+}
+
+// ---- 推理管线分段计时（aim 线程本地；与 GUI 渲染分段计时相互独立） ----
+// 抓屏由 CaptureFeed 后台线程持续进行（与推理并行）；aim 线程 consume 最新帧。
+// 统计窗口按 ~1 秒聚合，写 _scratch/ai_timing.log（由源文件位置推导仓库根），
+// 同时发布平均值到 Engine::Status 供状态页显示。消费线程侧各阶段逐帧相加 == interval；
+// 抓屏线程的 acquire 耗时与丢帧数单独作为并发参考字段（cap_acquire/cap_dropped）。
+enum AiStage : int {
+    kAiInterval = 0,  // 相邻已处理帧的完整间隔（等待新帧 + 全部处理 + 循环开销）
+    kAiWait,          // aim 线程阻塞等待 CaptureFeed 新帧（含抓屏节拍/超时唤醒）
+    kAiPreprocess,    // letterbox + CPU 双线性缩放 + 归一化
+    kAiRun,           // Ort::Session::Run
+    kAiDecode,        // 输出张量解码
+    kAiPost,          // 置信度过滤 + NMS + 模型输入像素 -> 画面像素
+    kAiAim,           // Aim::update + 触发键轮询 + 鼠标输出调用
+    kAiOther,         // 其余循环/状态发布开销
+    kAiStageCount
+};
+
+constexpr const char* kAiStageKeys[kAiStageCount] = {
+    "interval", "wait", "preprocess", "run", "decode", "post", "aim", "other"};
+
+struct AiTimingWindow {
+    Clock::time_point start{};
+    int frames = 0;
+    double sum[kAiStageCount] = {};
+    double mx[kAiStageCount] = {};
+    // 多目标/多类别观测（每窗口汇总，写日志用于 26s 模型实机核对）。
+    int det_sum = 0;          // 过阈值+NMS 后的检测框总数（所有类别）
+    int det_max = 0;
+    int cand_sum = 0;         // 按类别优先级筛选后、FOV 内候选目标数
+    int target_frames = 0;    // 有有效目标（触发键按住且选中）的帧数
+    std::string last_classes; // 最近一帧的类别统计（如 "敌人 2 · 队友 1"）
+};
+
+void ai_window_add(AiTimingWindow& w, const double (&vals)[kAiStageCount]) {
+    ++w.frames;
+    for (int i = 0; i < kAiStageCount; ++i) {
+        w.sum[i] += vals[i];
+        w.mx[i] = std::max(w.mx[i], vals[i]);
+    }
+}
+
+std::string ai_format(const char* fmt, ...) {
+    char buf[2048];
+    va_list args;
+    va_start(args, fmt);
+    std::vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+    return std::string(buf);
+}
+
+std::string ai_one_line(std::string s) {
+    for (char& c : s) {
+        if (c == '\r' || c == '\n') c = ' ';
+    }
+    return s;
+}
+
+std::string local_timestamp_text() {
+    const std::time_t now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+    std::tm tm{};
+    localtime_s(&tm, &now);
+    char buf[32];
+    std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tm);
+    return std::string(buf);
+}
+
+// 仓库根：由源文件位置推导（与 gui.cpp 的 frame_timing.log 一致）。
+std::filesystem::path source_repo_root() {
+    std::error_code ec;
+    const std::filesystem::path source = std::filesystem::absolute(std::filesystem::path(__FILE__), ec);
+    return source.parent_path().parent_path();
+}
+
+// 日志路径：默认 <repo>/_scratch/<fallback_file>；可用环境变量覆盖（相对路径相对仓库根）。
+// 隔离实测时用环境变量避免与其它/用户启动的实例写同一日志。
+std::filesystem::path resolve_repo_log_path(const char* env_name, const char* fallback_file) {
+    const std::filesystem::path root = source_repo_root();
+    std::filesystem::path path;
+    const char* env_path = std::getenv(env_name);
+    if (env_path != nullptr && *env_path != '\0') {
+        path = std::filesystem::path(std::string(env_path));
+        if (path.is_relative()) path = root / path;
+    } else {
+        path = root / "_scratch" / fallback_file;
+    }
+    std::error_code ec;
+    if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path(), ec);
+    return path;
+}
+
+std::string path_to_utf8(const std::filesystem::path& p) {
+    const std::u8string u = p.u8string();
+    return std::string(u.begin(), u.end());
+}
+
+std::string strafe_emit_log_path() {
+    return path_to_utf8(resolve_repo_log_path("APEX_STRAFE_EMIT_LOG", "strafe_emit.log"));
+}
+
+// 打开 _scratch/ai_timing.log（覆盖写）；默认推导方式与 gui.cpp 的 frame_timing.log 一致。
+FILE* open_ai_timing_log() {
+    const std::filesystem::path path = resolve_repo_log_path("APEX_AI_TIMING_LOG", "ai_timing.log");
+    FILE* file = _wfopen(path.c_str(), L"wb");
+    if (file == nullptr) return nullptr;
+    std::fputs("# apex_helper AI pipeline timing log v2 | steady_clock | milliseconds | one aggregated line per ~1s window\n", file);
+    std::fputs("# Capture runs on a background CaptureFeed thread (acquire + GPU crop + Map/readback); the aim thread consumes the latest frame. Active stages: wait (aim thread blocked for a fresh frame) + preprocess + run + decode + post + aim + other == interval.\n", file);
+    std::fputs("# cap_acquire_avg = capture thread acquire latency EMA (includes waiting for a new desktop frame + readback; runs concurrently, NOT part of the additive stage sum) | cap_dropped = mailbox frames overwritten because the consumer was slower | cap_produced = cumulative frames produced.\n", file);
+    std::fputs("# preprocess = letterbox + bilinear scale + normalize | run = Ort::Session::Run | decode = output decode | post = confidence filter + class-aware NMS + class stats + model->screen mapping | aim = class-priority filter + Aim::update + trigger poll + mouse output | other = loop/status overhead\n", file);
+    std::fputs("# fields: time frames elapsed_seconds fps fps_3s | provider fallback model dml_device build | cap_acquire_avg cap_dropped cap_produced | <stage>_avg <stage>_max ... | det_avg det_max cand_avg target_frames last_classes\n", file);
+    std::fflush(file);
+    return file;
+}
+
+// 3 秒滑动平均：最近 3 个 ~1s 窗口 FPS 的算术平均（窗口不足 3 个按已有平均）。
+struct StableFps {
+    double hist[3] = {0.0, 0.0, 0.0};
+    int count = 0;
+    int pos = 0;
+    void reset() {
+        hist[0] = hist[1] = hist[2] = 0.0;
+        count = 0;
+        pos = 0;
+    }
+    double add(double fps) {
+        hist[pos] = fps;
+        pos = (pos + 1) % 3;
+        if (count < 3) ++count;
+        double sum = 0.0;
+        for (int i = 0; i < count; ++i) sum += hist[i];
+        return count > 0 ? sum / static_cast<double>(count) : 0.0;
+    }
+};
+
+// ------------------------------------------------------------------ 检测诊断转储（默认关闭）
+// 开关：exe 目录上两级（仓库根）下的 _scratch/det_dump.on 文件。
+// 打开后把处理过的每一帧写为 _scratch/det_dump/dets.jsonl（原始输出/过滤后/屏幕坐标/候选/选中目标），
+// 并为前若干帧有检出的画面保存 _scratch/det_dump/frame_XXXX.bin（BGRA 紧排，宽高见 JSON）。
+// 只用于诊断：无检测时只有少量 JSON 行；写入失败不影响主循环。
+struct DetDump {
+    bool enabled = false;
+    int seq = 0;
+    int raw_saved = 0;
+    int max_log = 6000;   // 最多记录 6000 个有检出的帧（约 60s @100FPS；无检出帧不占额度）
+    int max_raw = 30;     // 最多保存 30 张有检出的原始帧（约 440MB 于 2560x1440）
+    FILE* f = nullptr;
+    std::filesystem::path dir;
+    std::filesystem::path marker;
+
+    void open(const std::string& exe_dir) {
+        std::error_code ec;
+        const std::filesystem::path root =
+            std::filesystem::path(exe_dir).parent_path().parent_path();
+        marker = root / "_scratch" / "det_dump.on";
+        if (!std::filesystem::exists(marker, ec)) return;
+        dir = root / "_scratch" / "det_dump";
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir, ec);
+        const std::filesystem::path log_path = dir / "dets.jsonl";
+        f = _wfopen(log_path.c_str(), L"wb");
+        if (f == nullptr) return;
+        enabled = true;
+        std::fputs("{\"schema\":\"apex-det-dump-v1\",\"note\":\"raw,kept = model input pixel space; screen,aim = frame (capture region) pixel space; aim/target are post class-priority candidates / selected target\"}\n", f);
+        std::fflush(f);
+    }
+
+    void close() {
+        if (f != nullptr) {
+            std::fclose(f);
+            f = nullptr;
+        }
+        enabled = false;
+    }
+
+    static void write_dets(FILE* out, const char* key, const std::vector<apex::Detection>& v,
+                           bool model_space) {
+        std::fprintf(out, ",\"%s\":[", key);
+        bool first = true;
+        for (const apex::Detection& d : v) {
+            if (!std::isfinite(d.cx) || !std::isfinite(d.cy) || !std::isfinite(d.w) ||
+                !std::isfinite(d.h) || !std::isfinite(d.score)) {
+                continue;
+            }
+            if (model_space && d.score < 0.01f) continue;  // 原始输出只留可能成框的低分行
+            std::fprintf(out, "%s{\"cx\":%.2f,\"cy\":%.2f,\"w\":%.2f,\"h\":%.2f,\"score\":%.4f,\"cls\":%d}",
+                         first ? "" : ",", static_cast<double>(d.cx), static_cast<double>(d.cy),
+                         static_cast<double>(d.w), static_cast<double>(d.h),
+                         static_cast<double>(d.score), d.class_id);
+            first = false;
+        }
+        std::fputc(']', out);
+    }
+
+    void frame(const apex::Frame& fr, const std::vector<apex::Detection>& raw,
+               const std::vector<apex::Detection>& kept, const std::vector<apex::Detection>& screen,
+               const std::vector<apex::Detection>& aim_input, const aim::AimOutput& out,
+               int model_size, bool end2end, bool nms_applied, float conf, float crosshair_x,
+               float crosshair_y) {
+        if (!enabled || f == nullptr) return;
+        if (kept.empty()) return;  // 只在确有检出（过 conf）时记录，避免空画面耗尽额度
+        std::error_code ec;
+        if (seq >= max_log || !std::filesystem::exists(marker, ec)) {
+            close();
+            return;
+        }
+        const long long t_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::system_clock::now().time_since_epoch())
+                                   .count();
+
+        std::string raw_file;
+        if (raw_saved < max_raw) {
+            char name[64];
+            std::snprintf(name, sizeof(name), "frame_%04d.bin", seq);
+            const std::filesystem::path p = dir / name;
+            if (FILE* rf = _wfopen(p.c_str(), L"wb")) {
+                const std::size_t bytes = fr.pixels.size();
+                if (std::fwrite(fr.pixels.data(), 1, bytes, rf) == bytes) raw_file = name;
+                std::fclose(rf);
+                if (!raw_file.empty()) ++raw_saved;
+            }
+        }
+
+        std::fprintf(f,
+                     "{\"seq\":%d,\"t_ms\":%lld,\"frame_w\":%d,\"frame_h\":%d,"
+                     "\"origin_x\":%d,\"origin_y\":%d,\"client_w\":%d,\"client_h\":%d,\"model\":%d,"
+                     "\"end2end\":%s,\"nms_applied\":%s,\"conf\":%.3f,\"crosshair\":[%.1f,%.1f]",
+                     seq, t_ms, fr.width, fr.height, fr.origin_x, fr.origin_y, fr.client_width,
+                     fr.client_height, model_size,
+                     end2end ? "true" : "false", nms_applied ? "true" : "false",
+                     static_cast<double>(conf), static_cast<double>(crosshair_x),
+                     static_cast<double>(crosshair_y));
+        if (!raw_file.empty()) std::fprintf(f, ",\"raw_file\":\"%s\"", raw_file.c_str());
+        write_dets(f, "raw", raw, true);
+        write_dets(f, "kept", kept, true);
+        write_dets(f, "screen", screen, false);
+        write_dets(f, "aim", aim_input, false);
+        std::fputs(",\"target\":", f);
+        if (out.target.valid) {
+            std::fprintf(f,
+                         "{\"valid\":true,\"cx\":%.2f,\"cy\":%.2f,\"w\":%.2f,\"h\":%.2f,"
+                         "\"score\":%.4f,\"cls\":%d,\"head\":%s,\"mag\":%.4f,\"strength\":%.4f,"
+                         "\"dist\":%.3f,\"aim_x\":%.2f,\"aim_y\":%.2f,\"dx\":%.4f,\"dy\":%.4f}",
+                         static_cast<double>(out.target.box.cx), static_cast<double>(out.target.box.cy),
+                         static_cast<double>(out.target.box.w), static_cast<double>(out.target.box.h),
+                         static_cast<double>(out.target.box.score), out.target.box.class_id,
+                         out.target.head ? "true" : "false", static_cast<double>(out.target.magnetic),
+                         static_cast<double>(out.target.strength),
+                         static_cast<double>(out.target.box_distance),
+                         static_cast<double>(out.target.aim_point.x),
+                         static_cast<double>(out.target.aim_point.y),
+                         static_cast<double>(out.delta.dx), static_cast<double>(out.delta.dy));
+        } else {
+            std::fputs("{\"valid\":false}", f);
+        }
+        std::fputs("}\n", f);
+        std::fflush(f);
+        ++seq;
+    }
+};
+
+// 内置一帧的采样值 -> 窗口；秒到点时写日志并返回 true（avg/summary 通过 avg 输出）。
+bool ai_flush_window(FILE* log, AiTimingWindow& w, Clock::time_point now,
+                     const std::string& meta, StableFps& stable, int* out_frames,
+                     double* out_fps, double* out_fps_stable,
+                     double (&out_avg)[kAiStageCount]) {
+    const double elapsed = std::chrono::duration<double>(now - w.start).count();
+    if (elapsed < 1.0) return false;
+    const int frames = w.frames;
+    const double fps = frames > 0 ? static_cast<double>(frames) / elapsed : 0.0;
+    const double fps_stable = stable.add(fps);
+    for (int i = 0; i < kAiStageCount; ++i) {
+        out_avg[i] = frames > 0 ? w.sum[i] / static_cast<double>(frames) : 0.0;
+    }
+    if (log != nullptr) {
+        std::string line = ai_format("%s frames=%d elapsed=%.3f fps=%.2f fps_3s=%.2f | %s",
+                                     local_timestamp_text().c_str(), frames, elapsed, fps,
+                                     fps_stable, meta.c_str());
+        for (int i = 0; i < kAiStageCount; ++i) {
+            const double mx = frames > 0 ? w.mx[i] : 0.0;
+            line += ai_format(" | %s_avg=%.3f %s_max=%.3f", kAiStageKeys[i], out_avg[i],
+                              kAiStageKeys[i], mx);
+        }
+        const double det_avg = frames > 0 ? static_cast<double>(w.det_sum) / frames : 0.0;
+        const double cand_avg = frames > 0 ? static_cast<double>(w.cand_sum) / frames : 0.0;
+        line += ai_format(" | det_avg=%.2f det_max=%d cand_avg=%.2f target_frames=%d last_classes=%s",
+                          det_avg, w.det_max, cand_avg, w.target_frames,
+                          w.last_classes.empty() ? "-" : w.last_classes.c_str());
+        std::fputs(line.c_str(), log);
+        std::fputc('\n', log);
+        std::fflush(log);
+    }
+    if (out_frames != nullptr) *out_frames = frames;
+    if (out_fps != nullptr) *out_fps = fps;
+    if (out_fps_stable != nullptr) *out_fps_stable = fps_stable;
+    w = AiTimingWindow{};
+    w.start = now;
+    return true;
+}
+
+// ---- 真实输出后端的线程安全路由 ----
+// 说明：
+//   * move_mouse/key 在路由锁内转发：同一时刻只有一个后端调用在执行（kmnet SDK 调用不可重入），
+//     且与后端替换互斥（旧后端不会在还有调用在飞时被 shutdown，避免关 socket 竞态）。
+//   * kind() 对 StrafeController 恒定报告 Kmnet：StrafeController 在构造时用 kind() 决定是否启用
+//     「kmnet 硬件注入键的 HID 回声抑制」。SendInput 注入事件带 LLKHF_INJECTED 已被 hook 过滤，所以
+//     常开回声抑制在 SendInput 模式下没有副作用，却能在运行时切到 kmnet 后继续防止自激。
+//     真实类型用 active_kind() 查询（状态页显示）。
+class BackendRouter final : public output::Backend {
+public:
+    BackendRouter() = default;
+    ~BackendRouter() override { shutdown(); }
+
+    // 安装新后端并返回被替换下来的旧后端（由调用方在锁外 shutdown）。next 可为空（卸载）。
+    std::unique_ptr<output::Backend> install(std::unique_ptr<output::Backend> next) {
+        std::lock_guard<std::mutex> lk(mu_);
+        std::unique_ptr<output::Backend> old = std::move(current_);
+        current_ = std::move(next);
+        return old;
+    }
+
+    bool init(const config::AppConfig&, std::string& err) override {
+        err = "BackendRouter::init 不应被调用（输出管理线程直接初始化真实后端）";
+        return false;
+    }
+
+    void shutdown() override {
+        std::unique_ptr<output::Backend> old = install(nullptr);
+        if (old) old->shutdown();
+    }
+
+    bool move_mouse(int dx, int dy) override {
+        std::lock_guard<std::mutex> lk(mu_);
+        return current_ ? current_->move_mouse(dx, dy) : false;
+    }
+
+    bool key(int vk, bool down) override {
+        std::lock_guard<std::mutex> lk(mu_);
+        return current_ ? current_->key(vk, down) : false;
+    }
+
+    // 恒定 Kmnet：见类头说明（保证 StrafeController 始终启用硬件注入回声抑制）。
+    output::BackendKind kind() const noexcept override { return output::BackendKind::Kmnet; }
+
+    bool ready() const noexcept override {
+        std::lock_guard<std::mutex> lk(mu_);
+        return current_ && current_->ready();
+    }
+
+    std::string status() const override {
+        std::lock_guard<std::mutex> lk(mu_);
+        return current_ ? current_->status() : std::string("输出后端初始化中…");
+    }
+
+    output::BackendKind active_kind() const noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        return current_ ? current_->kind() : output::BackendKind::Kmnet;
+    }
+
+    bool has_backend() const noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        return current_ != nullptr;
+    }
+
+private:
+    mutable std::mutex mu_;
+    std::unique_ptr<output::Backend> current_;
+};
+
+// 输出后端的「身份」：这些字段任一变化就需要重建后端。
+struct OutputKey {
+    std::string backend;
+    std::string ip;
+    std::string mac;
+    int port = 0;
+    OutputKey() = default;
+    OutputKey(std::string backend_in, std::string ip_in, int port_in, std::string mac_in)
+        : backend(std::move(backend_in)), ip(std::move(ip_in)), mac(std::move(mac_in)), port(port_in) {}
+    bool operator==(const OutputKey&) const = default;
+};
+
+OutputKey output_key(const config::AppConfig& c) {
+    return OutputKey{c.output_backend, c.kmnet_ip, c.kmnet_port, c.kmnet_mac};
+}
+
+const char* kind_text(output::BackendKind k) noexcept {
+    return k == output::BackendKind::Kmnet ? "kmnet" : "sendinput";
+}
+
+}  // namespace
+
+struct Engine::Impl {
+    // ---- 共享配置快照（shared_ptr<const AppConfig>，加锁替换指针） ----
+    mutable std::mutex cfg_mu;
+    ConfigPtr cfg;
+    std::string exe_dir;
+
+    // ---- 共享状态 ----
+    mutable std::mutex status_mu;
+    Status status;
+
+    // ---- 身法键位映射快照（GUI 键位表） ----
+    mutable std::mutex keymap_mu;
+    apex::KeyMap keymap;
+
+    // ---- 控制标志 ----
+    std::atomic<bool> stop{false};
+    std::atomic<bool> running{false};
+    std::atomic<bool> overlay_visible{true};
+    std::atomic<bool> strafe_reload{false};
+    std::atomic<bool> hotkey_suppressed{false};
+    std::atomic<int> overlay_hotkey_vk{VK_INSERT};
+
+    // ---- 输出 ----
+    BackendRouter router;
+    std::mutex out_mu;
+    std::condition_variable out_cv;
+
+    // ---- 抓屏供给（capture 线程 -> aim 线程最新帧邮箱） ----
+    std::unique_ptr<apex::CaptureFeed> capture_feed;
+
+    // ---- 身法 ----
+    std::unique_ptr<strafe::StrafeController> controller;
+    std::string applied_strafe_cfg_path;
+    hook::KeyboardHook keyboard_hook;
+    // 仅由 hook 线程（含钩子回调）读写：热键按下锁存，防自动重复重复触发。
+    bool hotkey_down_overlay = false;
+
+    // ---- 线程 ----
+    std::thread aim_thread;
+    std::thread strafe_hook_thread;
+    std::thread strafe_tick_thread;
+    std::thread output_thread;
+
+    // ------------------------------------------------------------------ 工具
+    ConfigPtr config_snapshot() const {
+        std::lock_guard<std::mutex> lk(cfg_mu);
+        return cfg ? cfg : std::make_shared<const config::AppConfig>(config::default_config());
+    }
+
+    template <typename Fn>
+    void update_status(Fn&& fn) {
+        std::lock_guard<std::mutex> lk(status_mu);
+        fn(status);
+    }
+
+    // 原子替换配置快照：先 clamp 副本，再在锁内替换 shared_ptr。
+    void store_config(const config::AppConfig& in) {
+        auto next = std::make_shared<config::AppConfig>(in);
+        config::clamp(*next);
+        const int hotkey = next->overlay_hotkey_vk;
+        {
+            std::lock_guard<std::mutex> lk(cfg_mu);
+            cfg = std::move(next);
+        }
+        overlay_hotkey_vk.store(hotkey, std::memory_order_relaxed);
+    }
+
+    // 可被 stop 打断的睡眠（5ms 粒度）。
+    bool sleep_ms(int ms) const {
+        const auto deadline = Clock::now() + std::chrono::milliseconds(ms);
+        for (;;) {
+            if (stop.load(std::memory_order_acquire)) return false;
+            const auto now = Clock::now();
+            if (now >= deadline) return true;
+            const auto remain =
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+            std::this_thread::sleep_for(std::chrono::milliseconds(std::clamp<std::int64_t>(remain, 1, 5)));
+        }
+    }
+
+    // ------------------------------------------------------------------ 身法
+    // 重新读取 cfg 并更新控制器 + GUI 快照（在 hook 线程调用）。
+    void load_keymap_snapshot(const std::string& rel_path) {
+        const std::string path = config::resolve_path(exe_dir, rel_path);
+        std::string err;
+        apex::KeyMap km = strafe::load_autoexec(path, err);
+        if (controller) controller->set_keymap(km);
+        {
+            std::lock_guard<std::mutex> lk(keymap_mu);
+            keymap = km;
+        }
+        update_status([&](Status& s) {
+            s.strafe_error = err;
+            s.keymap_bindings = static_cast<int>(km.vk_to_dirs.size());
+        });
+    }
+
+    void publish_strafe_status() {
+        if (!controller) return;
+        const strafe::StrafeSnapshot snap = controller->snapshot();
+        update_status([&](Status& s) {
+            s.strafe_enabled = snap.enabled;
+            s.strafe_directions = snap.directions;
+            s.strafe_injected_keys = snap.injected_keys;
+            s.strafe_lurch_active = snap.lurch_active;
+            s.strafe_lurch_phase_down = snap.lurch_phase_down;
+            s.strafe_turbo_jump_active = snap.turbo_jump_active;
+            s.strafe_turbo_jump_phase_down = snap.turbo_jump_phase_down;
+        });
+    }
+
+    // 钩子回调（hook 线程）：只做 O(1) 入队与热键边沿切换。
+    void on_key_event(const apex::KeyEvent& ev) {
+        if (controller) controller->push_event(ev);
+
+        const int overlay_vk = overlay_hotkey_vk.load(std::memory_order_relaxed);
+        if (overlay_vk != 0 && ev.vk == overlay_vk) {
+            if (ev.down) {
+                if (!hotkey_down_overlay) {
+                    hotkey_down_overlay = true;
+                    if (!hotkey_suppressed.load(std::memory_order_relaxed)) {
+                        overlay_visible.store(!overlay_visible.load(std::memory_order_relaxed),
+                                              std::memory_order_relaxed);
+                    }
+                }
+            } else {
+                hotkey_down_overlay = false;
+            }
+            return;  // 显隐热键处理完毕
+        }
+    }
+
+    void strafe_hook_main() {
+        std::string hook_err;
+        const bool hook_ok = keyboard_hook.start(
+            [this](const apex::KeyEvent& ev) { on_key_event(ev); }, &hook_err);
+        update_status([&](Status& s) {
+            s.hook_active = hook_ok;
+            if (!hook_ok) s.strafe_error = hook_err;
+        });
+        hotkey_down_overlay = false;
+
+        while (!stop.load(std::memory_order_acquire)) {
+            // 泵消息是 WH_KEYBOARD_LL 回调送达的前提（回调在本线程的 PeekMessage 内执行）。
+            MSG msg{};
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+
+            const ConfigPtr cfgp = config_snapshot();
+            const config::AppConfig& c = *cfgp;
+            overlay_hotkey_vk.store(c.overlay_hotkey_vk, std::memory_order_relaxed);
+
+            const bool reload = strafe_reload.exchange(false, std::memory_order_acq_rel);
+            if (reload || c.strafe_cfg_path != applied_strafe_cfg_path) {
+                applied_strafe_cfg_path = c.strafe_cfg_path;
+                load_keymap_snapshot(c.strafe_cfg_path);
+            }
+            if (controller) {
+                controller->set_enabled(c.strafe_enabled);
+            }
+            publish_strafe_status();
+            Sleep(1);
+        }
+
+        keyboard_hook.stop();
+        update_status([](Status& s) { s.hook_active = false; });
+        hotkey_down_overlay = false;
+    }
+
+    // ------------------------------------------------------------------ 输出
+    void apply_output(const config::AppConfig& c) {
+        std::unique_ptr<output::Backend> next = output::make_backend_for_config(c);
+        if (!next) {
+            update_status([](Status& s) { s.backend_error = "无法创建输出后端"; });
+            return;
+        }
+        std::string err;
+        const bool ok = next->init(c, err);
+        // 替换在锁内完成（与 move_mouse/key 互斥），旧后端在锁外关闭。
+        std::unique_ptr<output::Backend> old = router.install(std::move(next));
+        if (old) old->shutdown();
+        update_status([&](Status& s) {
+            s.backend_kind = kind_text(router.active_kind());
+            s.backend_error = ok ? std::string() : err;
+        });
+    }
+
+    void output_main() {
+        bool have_applied = false;
+        OutputKey applied{};
+        for (;;) {
+            if (stop.load(std::memory_order_acquire)) break;
+            const ConfigPtr cfgp = config_snapshot();
+            const OutputKey key = output_key(*cfgp);
+
+            if (have_applied && key == applied) {
+                // 空闲：等配置变化通知（set_config 不通知，这里靠 500ms 超时 + stop 唤醒）。
+                std::unique_lock<std::mutex> lk(out_mu);
+                out_cv.wait_for(lk, std::chrono::milliseconds(500), [this] {
+                    return stop.load(std::memory_order_acquire);
+                });
+                continue;
+            }
+
+            ConfigPtr target_cfg = cfgp;
+            OutputKey target_key = key;
+            if (have_applied) {
+                // 去抖：输出参数（ip/端口连续输入）稳定 400ms 后再重建后端，避免每次按键都握手。
+                bool apply_now = false;
+                auto stable_since = Clock::now();
+                while (!stop.load(std::memory_order_acquire)) {
+                    Sleep(25);
+                    if (stop.load(std::memory_order_acquire)) break;
+                    ConfigPtr newest = config_snapshot();
+                    const OutputKey newest_key = output_key(*newest);
+                    if (!(newest_key == target_key)) {
+                        target_key = newest_key;
+                        target_cfg = newest;
+                        stable_since = Clock::now();
+                    } else if (Clock::now() - stable_since >= std::chrono::milliseconds(400)) {
+                        apply_now = true;
+                        break;
+                    }
+                }
+                if (stop.load(std::memory_order_acquire)) break;
+                if (!apply_now) continue;
+            }
+
+            apply_output(*target_cfg);
+            applied = target_key;
+            have_applied = true;
+        }
+    }
+
+    // ------------------------------------------------------------------ 瞄准主循环
+    void aim_main() {
+        apex::CaptureFeed& feed = *capture_feed;
+        apex::Detector detector;
+        aim::Aim aim;
+        apex::Frame frame;
+        std::vector<apex::Detection> raw;
+        std::vector<apex::Detection> filtered;
+        std::vector<apex::Detection> screen;
+        DetDump det_dump;
+        det_dump.open(exe_dir);
+        int last_aim_frame_w = 0;
+        int last_aim_frame_h = 0;
+        int last_aim_origin_x = 0;
+        int last_aim_origin_y = 0;
+        int last_aim_client_w = 0;
+        int last_aim_client_h = 0;
+
+        std::string applied_model_key;
+        bool model_ok = false;
+        Clock::time_point model_retry_after{};
+
+        // AI 管线分段计时：日志句柄常驻，窗口 ~1s 聚合；pending_wait_ms 记录两次成功处理帧之间的等待
+        // （抓帧失败轮询、循环尾部休眠、推理失败重试），并入下一帧的 interval。
+        FILE* ai_log = open_ai_timing_log();
+        AiTimingWindow ai_win;
+        ai_win.start = Clock::now();
+        StableFps ai_stable;
+        double pending_wait_ms = 0.0;
+        double ai_avg[kAiStageCount] = {};
+        auto ai_meta = [&]() {
+            const ConfigPtr cur = config_snapshot();
+            const std::string fallback =
+                detector.fallback_reason().empty() ? std::string("-")
+                                                   : ai_one_line(detector.fallback_reason());
+            const apex::CaptureFeedState cs =
+                capture_feed ? capture_feed->state() : apex::CaptureFeedState{};
+            return ai_format("provider=%s fallback=%s model_input=%d dml_device=%d build=%s | "
+                             "output=%s nms=%s region=%dx%d@%d,%d client=%dx%d | "
+                             "cap_acquire_avg=%.3f cap_dropped=%llu cap_produced=%llu",
+                             detector.provider().empty() ? "-" : detector.provider().c_str(),
+                             fallback.c_str(), detector.model_size(), cur->dml_device_id,
+                             kBuildMode,
+                             detector.output_is_end2end() ? "end2end" : "channels-first",
+                             detector.output_is_end2end() ? "dedup" : "on", cs.width, cs.height,
+                             cs.origin_x, cs.origin_y, cs.client_width, cs.client_height,
+                             cs.acquire_ms, cs.dropped, cs.produced);
+        };
+        auto flush_ai = [&](Clock::time_point now) {
+            int frames = 0;
+            double ai_fps = 0.0;
+            double ai_fps_stable = 0.0;
+            if (!ai_flush_window(ai_log, ai_win, now, ai_meta(), ai_stable, &frames, &ai_fps,
+                                 &ai_fps_stable, ai_avg)) {
+                return;
+            }
+            const apex::CaptureFeedState cs =
+                capture_feed ? capture_feed->state() : apex::CaptureFeedState{};
+            update_status([&](Status& s) {
+                s.ai_fps = ai_fps;
+                s.ai_fps_stable = ai_fps_stable;
+                s.ai_frames = frames;
+                s.ai_model_size = detector.model_size();
+                s.ai_interval_ms = ai_avg[kAiInterval];
+                s.ai_acquire_ms = cs.acquire_ms;
+                s.ai_preprocess_ms = ai_avg[kAiPreprocess];
+                s.ai_run_ms = ai_avg[kAiRun];
+                s.ai_decode_ms = ai_avg[kAiDecode];
+                s.ai_post_ms = ai_avg[kAiPost];
+                s.ai_aim_ms = ai_avg[kAiAim];
+                s.ai_wait_ms = ai_avg[kAiWait];
+                s.ai_other_ms = ai_avg[kAiOther];
+                s.ai_capture_dropped = cs.dropped;
+            });
+        };
+
+        auto fps_window = Clock::now();
+        int fps_frames = 0;
+        double fps = 0.0;
+        Clock::time_point last_frame_time{};
+        Clock::time_point last_aim_time{};
+        bool have_last_aim = false;
+        double inf_ema_ms = 0.0;
+        bool have_inf_ema = false;
+        float residual_x = 0.0f;
+        float residual_y = 0.0f;
+
+        while (!stop.load(std::memory_order_acquire)) {
+            const ConfigPtr cfgp = config_snapshot();
+            const config::AppConfig& c = *cfgp;
+            Clock::time_point iter_start = Clock::now();
+            // 吸附范围同时决定中心检测区域边长；变化在抓屏线程下一次 acquire 生效（重建 staging）。
+            if (capture_feed) capture_feed->set_fov_radius(static_cast<float>(c.fov_radius_px));
+
+            // ---------- 1) 模型：路径 / provider / 设备 / 归一化 变化时重建会话 ----------
+            const std::string model_path = config::resolve_path(exe_dir, c.model_path);
+            const std::string model_key = model_path + '\n' + c.provider + '\n' +
+                                          std::to_string(c.dml_device_id) + '\n' +
+                                          (c.input_255 ? "1" : "0");
+            const bool model_changed = (model_key != applied_model_key);
+            if (model_changed || (!model_ok && Clock::now() >= model_retry_after)) {
+                detector.shutdown();
+                applied_model_key = model_key;
+                std::string init_err;
+                model_ok = detector.init(model_path, c.provider, c.dml_device_id, c.input_255, init_err);
+                if (model_ok) {
+                    ai_win = AiTimingWindow{};
+                    ai_win.start = Clock::now();
+                    ai_stable.reset();
+                    iter_start = Clock::now();  // 模型初始化耗时不计入首帧 interval
+                    pending_wait_ms = 0.0;
+                    // 模型重建后旧目标框/平滑状态不再对应；下一帧从零开始。
+                    aim.reset();
+                    residual_x = 0.0f;
+                    residual_y = 0.0f;
+                    have_last_aim = false;
+                    last_aim_frame_w = 0;
+                    last_aim_frame_h = 0;
+                    last_aim_origin_x = 0;
+                    last_aim_origin_y = 0;
+                    last_aim_client_w = 0;
+                    last_aim_client_h = 0;
+                    update_status([&](Status& s) {
+                        s.model_ready = true;
+                        s.provider = detector.provider();
+                        s.output_layout = detector.output_layout();
+                        s.fallback_reason = detector.fallback_reason();
+                        s.model_classes = model_classes_text(detector);
+                        s.ai_model_size = detector.model_size();
+                        s.model_error.clear();
+                    });
+                } else {
+                    model_retry_after = Clock::now() + std::chrono::milliseconds(1000);
+                    aim.set_trigger(false);
+                    update_status([&](Status& s) {
+                        s.model_ready = false;
+                        s.provider.clear();
+                        s.output_layout.clear();
+                        s.fallback_reason.clear();
+                        s.model_classes.clear();
+                        s.model_error = init_err;
+                        s.fps = 0.0;
+                        s.inference_ms = 0.0;
+                        s.trigger_down = false;
+                        reset_aim_fields(s);
+                    });
+                }
+            }
+            if (!model_ok) {
+                if (!sleep_ms(50)) break;
+                pending_wait_ms = 0.0;
+                continue;
+            }
+
+            // ---------- 2) 等抓屏线程供给最新帧（CaptureFeed；抓帧/回读与推理并行） ----------
+            // 每 100ms 超时醒来一次：无窗口/抓屏失败/最小化时仍能刷新状态页并及时响应 stop。
+            const Clock::time_point consume_start = Clock::now();
+            const auto consumed = feed.consume(frame, 100);
+            const Clock::time_point frame_arrival = Clock::now();
+            if (consumed == apex::CaptureFeed::Consume::Stopped) break;
+            if (consumed == apex::CaptureFeed::Consume::Timeout) {
+                const apex::CaptureFeedState ts = feed.state();
+                const Clock::time_point now_t = Clock::now();
+                update_status([&](Status& s) {
+                    s.apex_found = ts.apex_found;
+                    s.capture_active = ts.active;
+                    s.capture_fallback = ts.fallback;
+                    s.capture_mode = ts.mode;
+                    s.capture_error = ts.error;
+                });
+                if ((now_t - last_frame_time) > std::chrono::milliseconds(700)) {
+                    // 长时间无新帧（窗口最小化/关闭/抓屏异常）：清零 FPS/瞄准并重置统计窗口，避免空闲污染恢复后的区间。
+                    fps = 0.0;
+                    fps_frames = 0;
+                    fps_window = now_t;
+                    aim.set_trigger(false);
+                    pending_wait_ms = 0.0;
+                    ai_win = AiTimingWindow{};
+                    ai_win.start = now_t;
+                    ai_stable.reset();
+                    update_status([](Status& s) {
+                        s.fps = 0.0;
+                        s.trigger_down = false;
+                        reset_aim_fields(s);
+                    });
+                } else {
+                    pending_wait_ms += ms_between(iter_start, now_t);
+                }
+                continue;
+            }
+            const double consume_wait_ms = ms_between(consume_start, frame_arrival);
+            const apex::CaptureFeedState cs = feed.state();
+            last_frame_time = frame_arrival;
+
+            // ---------- 4) 推理 ----------
+            const auto infer_start = Clock::now();
+            apex::PredictTimings predict_times;
+            std::string predict_err;
+            if (!detector.predict(frame.pixels.data(), frame.width, frame.height, raw, predict_err,
+                                  &predict_times)) {
+                aim.set_trigger(false);
+                update_status([&](Status& s) {
+                    // 运行期回退（auto 模式下 DML 失败后重建 CPU 会话）可能改变 provider/原因，需刷新。
+                    s.model_ready = detector.ready();
+                    s.provider = detector.provider();
+                    s.output_layout = detector.output_layout();
+                    s.fallback_reason = detector.fallback_reason();
+                    s.model_error = predict_err;
+                    s.fps = 0.0;
+                    s.trigger_down = false;
+                    reset_aim_fields(s);
+                });
+                if (!sleep_ms(10)) break;
+                pending_wait_ms += ms_between(iter_start, Clock::now());
+                continue;
+            }
+            const double infer_ms =
+                std::chrono::duration<double, std::milli>(Clock::now() - infer_start).count();
+            inf_ema_ms = have_inf_ema ? (inf_ema_ms * 0.9 + infer_ms * 0.1) : infer_ms;
+            have_inf_ema = true;
+
+            // ---------- 5) 置信度过滤 + 同类去重 + 区域像素 -> 客户区屏幕坐标 ----------
+            const Clock::time_point post_start = Clock::now();
+            filtered.clear();
+            const float conf = static_cast<float>(c.conf_threshold);
+            for (const apex::Detection& d : raw) {
+                if (std::isfinite(d.score) && d.score >= conf && std::isfinite(d.cx) &&
+                    std::isfinite(d.cy) && std::isfinite(d.w) && std::isfinite(d.h) && d.w > 0.0f &&
+                    d.h > 0.0f) {
+                    filtered.push_back(d);
+                }
+            }
+            // 26s 的 end2end [1,300,6]：不需要整类二次 NMS，但实测 conf=0.15 下 one2one TopK
+            // 仍会输出同目标重复框（IoU 0.71–0.98，70/3085 帧同目标双框且低分框更近准星被选中），
+            // 因此走 nms_for_output 的轻量重复框清理（IoU>=0.65）；640 模型仍走常规 NMS 0.45。
+            const bool end2end_output = detector.output_is_end2end();
+            const std::vector<apex::Detection> kept =
+                apex::nms_for_output(filtered, end2end_output, kAimNmsIou);
+            const apex::Letterbox lb =
+                apex::make_letterbox(frame.width, frame.height, detector.model_size());
+            screen.clear();
+            screen.reserve(kept.size());
+            // 中心区域像素 -> 客户区屏幕坐标（区域左上角偏移 + 缩放反算）；FOV/选靶/磁吸都用屏幕 px。
+            for (const apex::Detection& d : kept) {
+                screen.push_back(apex::model_to_client(d, lb, frame.origin_x, frame.origin_y));
+            }
+
+            // 多类别：过阈值 + 去重后按 class_id 统计（检测仅覆盖中心区域；队友/装置等全部显示）。
+            std::map<int, int> class_counts;
+            for (const apex::Detection& d : screen) ++class_counts[d.class_id];
+            std::string class_summary;
+            for (const auto& [id, count] : class_counts) {
+                if (!class_summary.empty()) class_summary += " · ";
+                class_summary += class_label(detector, id) + " " + std::to_string(count);
+            }
+            const double post_ms = ms_between(post_start, Clock::now());
+
+            // ---------- 6) 自瞄（触发键按住才输出） ----------
+            const Clock::time_point aim_start = Clock::now();
+            const aim::AimParams aim_params = aim::params_from_config(c);
+            aim.set_params(aim_params);
+            // 准星始终是完整客户区中心；检测区域居中，但客户区尺寸变化时两者都要按新客户区重算。
+            const int client_w = frame.client_width > 0 ? frame.client_width : frame.width;
+            const int client_h = frame.client_height > 0 ? frame.client_height : frame.height;
+            const float crosshair_x = static_cast<float>(client_w) * 0.5f;
+            const float crosshair_y = static_cast<float>(client_h) * 0.5f;
+            // 多类别/多 id 选靶（策略固定，不暴露为滑块）：0=敌人 优先 → 2=倒地；队友(1)/装置(3) 不参与。
+            // 先在该类别 FOV 内候选中选最近准星；Aim 内部再对上一帧目标做时间滞回。
+            const std::vector<apex::Detection> aim_input = aim::filter_by_class_priority(
+                screen, crosshair_x, crosshair_y, aim_params.fov_radius_px, kTargetClassPriority);
+            const int aim_candidates = static_cast<int>(aim_input.size());
+            const bool trigger_down = c.trigger_vk != 0 && (::GetAsyncKeyState(c.trigger_vk) & 0x8000) != 0;
+            // 检测区域尺寸/原点或客户区尺寸变化（FOV 调整、2048x1152 <-> 2560x1440）：
+            // 屏幕坐标基准改变，必须丢弃旧目标框与平滑状态；否则旧坐标会参与滞回/复位判定。
+            if (frame.width != last_aim_frame_w || frame.height != last_aim_frame_h ||
+                frame.origin_x != last_aim_origin_x || frame.origin_y != last_aim_origin_y ||
+                client_w != last_aim_client_w || client_h != last_aim_client_h) {
+                aim.reset();
+                residual_x = 0.0f;
+                residual_y = 0.0f;
+                have_last_aim = false;
+                last_aim_frame_w = frame.width;
+                last_aim_frame_h = frame.height;
+                last_aim_origin_x = frame.origin_x;
+                last_aim_origin_y = frame.origin_y;
+                last_aim_client_w = client_w;
+                last_aim_client_h = client_h;
+            }
+            aim.set_trigger(trigger_down);
+            const auto now = Clock::now();
+            double dt = 1.0 / 60.0;
+            if (have_last_aim) dt = std::chrono::duration<double>(now - last_aim_time).count();
+            last_aim_time = now;
+            have_last_aim = true;
+            dt = std::clamp(dt, 1.0 / 1000.0, 0.25);
+            const aim::AimOutput out =
+                aim.update(aim_input, crosshair_x, crosshair_y, static_cast<float>(dt));
+            const bool aim_magnetic = out.target.valid && out.target.strength > 0.0f;
+
+            int sent_dx = 0;
+            int sent_dy = 0;
+            bool output_ok = false;
+            if (trigger_down) {
+                // 保留小数残差，避免小幅位移被逐帧取整吞掉。
+                residual_x += out.delta.dx;
+                residual_y += out.delta.dy;
+                sent_dx = static_cast<int>(std::lround(residual_x));
+                sent_dy = static_cast<int>(std::lround(residual_y));
+                residual_x = std::clamp(residual_x - static_cast<float>(sent_dx), -8.0f, 8.0f);
+                residual_y = std::clamp(residual_y - static_cast<float>(sent_dy), -8.0f, 8.0f);
+                if (sent_dx != 0 || sent_dy != 0) output_ok = router.move_mouse(sent_dx, sent_dy);
+            } else {
+                residual_x = 0.0f;
+                residual_y = 0.0f;
+            }
+            const double aim_ms = ms_between(aim_start, Clock::now());
+            // 诊断转储（默认关闭；仅当 _scratch/det_dump.on 存在时写入，位于计时区外，不改变正常路径指标）。
+            det_dump.frame(frame, raw, kept, screen, aim_input, out, detector.model_size(),
+                           end2end_output, true, conf, crosshair_x, crosshair_y);
+
+            // ---------- 7) 帧率统计（0.5s 窗口） ----------
+            ++fps_frames;
+            const double fps_window_s = std::chrono::duration<double>(now - fps_window).count();
+            if (fps_window_s >= 0.5) {
+                fps = static_cast<double>(fps_frames) / fps_window_s;
+                fps_frames = 0;
+                fps_window = now;
+            }
+
+            // ---------- 8) 发布状态 ----------
+            update_status([&](Status& s) {
+                s.apex_found = cs.apex_found;
+                s.capture_active = cs.active;
+                s.capture_fallback = cs.fallback;
+                s.capture_mode = cs.mode;
+                s.capture_error = cs.error;
+                s.frame_width = frame.width;
+                s.frame_height = frame.height;
+                s.frame_origin_x = frame.origin_x;
+                s.frame_origin_y = frame.origin_y;
+                s.frame_client_width = client_w;
+                s.frame_client_height = client_h;
+                s.model_ready = detector.ready();
+                s.provider = detector.provider();
+                s.output_layout = detector.output_layout();
+                s.fallback_reason = detector.fallback_reason();
+                s.model_classes = model_classes_text(detector);
+                s.model_error.clear();
+                s.fps = fps;
+                s.inference_ms = inf_ema_ms;
+                s.detection_count = static_cast<int>(screen.size());
+                s.detection_class_summary = class_summary;
+                s.aim_candidates = aim_candidates;
+                s.aim_magnetic = aim_magnetic;
+                s.trigger_down = trigger_down;
+                s.target_valid = out.target.valid;
+                if (out.target.valid) {
+                    s.target_cx = out.target.box.cx;
+                    s.target_cy = out.target.box.cy;
+                    s.target_aim_x = out.target.aim_point.x;
+                    s.target_aim_y = out.target.aim_point.y;
+                    s.target_distance = out.target.box_distance;
+                    s.target_strength = out.target.strength;
+                    s.target_score = out.target.box.score;
+                    s.target_head = out.target.head;
+                    s.target_class_id = out.target.box.class_id;
+                    s.target_class_name = detector.class_name(out.target.box.class_id);
+                    s.target_magnetic = out.target.magnetic;
+                } else {
+                    s.target_cx = 0.0f;
+                    s.target_cy = 0.0f;
+                    s.target_aim_x = 0.0f;
+                    s.target_aim_y = 0.0f;
+                    s.target_distance = 0.0f;
+                    s.target_strength = 0.0f;
+                    s.target_score = 0.0f;
+                    s.target_head = true;
+                    s.target_class_id = -1;
+                    s.target_class_name.clear();
+                    s.target_magnetic = 0.0f;
+                }
+                s.delta_dx = out.delta.dx;
+                s.delta_dy = out.delta.dy;
+                s.sent_dx = sent_dx;
+                s.sent_dy = sent_dy;
+                s.output_ok = output_ok;
+            });
+
+            // ---------- 9) AI 管线分段计时：本帧各阶段入窗口，秒到点写 ai_timing.log + 发布状态 ----------
+            {
+                const double frame_work_ms = ms_between(iter_start, Clock::now());
+                const double interval_ms = pending_wait_ms + frame_work_ms;
+                // wait = aim 线程等待新帧（含本轮 consume 阻塞 + 之前的超时等待）；其余为处理阶段。
+                const double wait_total_ms = pending_wait_ms + consume_wait_ms;
+                const double measured_ms = wait_total_ms + predict_times.preprocess_ms +
+                                           predict_times.run_ms + predict_times.decode_ms +
+                                           post_ms + aim_ms;
+                double other_ms = interval_ms - measured_ms;
+                if (other_ms < 0.0) other_ms = 0.0;
+                const double ai_sample[kAiStageCount] = {
+                    interval_ms, wait_total_ms, predict_times.preprocess_ms,
+                    predict_times.run_ms, predict_times.decode_ms, post_ms,
+                    aim_ms, other_ms};
+                // 多目标/多类别观测（26s 模型实机核对：检出数、候选数、类别分布、命中帧数）。
+                const int det_count = static_cast<int>(screen.size());
+                ai_win.det_sum += det_count;
+                ai_win.det_max = std::max(ai_win.det_max, det_count);
+                ai_win.cand_sum += aim_candidates;
+                if (out.target.valid) ++ai_win.target_frames;
+                if (!class_summary.empty()) ai_win.last_classes = class_summary;
+                ai_window_add(ai_win, ai_sample);
+                pending_wait_ms = 0.0;
+                flush_ai(Clock::now());
+            }
+
+            // 抓屏节拍/回退降速由 CaptureFeed 线程负责；aim 线程不再额外 sleep。
+        }
+
+        if (ai_log != nullptr) {
+            std::fclose(ai_log);
+            ai_log = nullptr;
+        }
+        det_dump.close();
+
+        update_status([](Status& s) {
+            s.model_ready = false;
+            s.capture_active = false;
+            s.fps = 0.0;
+            s.inference_ms = 0.0;
+            s.trigger_down = false;
+            reset_aim_fields(s);
+        });
+    }
+
+    // ------------------------------------------------------------------ 生命周期
+    void stop_threads() {
+        stop.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(out_mu);
+        }
+        out_cv.notify_all();
+        if (controller) controller->request_stop();
+        // 先停抓屏线程（唤醒 aim 线程阻塞的 consume），再 join aim 线程。
+        if (capture_feed) capture_feed->stop();
+
+        if (aim_thread.joinable()) aim_thread.join();
+        if (strafe_tick_thread.joinable()) strafe_tick_thread.join();
+        if (strafe_hook_thread.joinable()) strafe_hook_thread.join();
+        if (output_thread.joinable()) output_thread.join();
+        controller.reset();
+        capture_feed.reset();
+
+        router.shutdown();
+        running.store(false, std::memory_order_release);
+        update_status([](Status& s) {
+            s.running = false;
+            s.hook_active = false;
+            s.model_ready = false;
+            s.capture_active = false;
+            s.fps = 0.0;
+            s.inference_ms = 0.0;
+            s.trigger_down = false;
+            s.strafe_directions.clear();
+            s.strafe_injected_keys.clear();
+            s.strafe_lurch_active = false;
+            s.strafe_lurch_phase_down = false;
+            s.strafe_turbo_jump_active = false;
+            s.strafe_turbo_jump_phase_down = false;
+            s.backend_ready = false;
+            reset_aim_fields(s);
+        });
+    }
+};
+
+Engine::Engine() : impl_(std::make_unique<Impl>()) {}
+Engine::~Engine() { stop(); }
+
+bool Engine::start(const config::AppConfig& initial_config, std::string* err) {
+    Impl& d = *impl_;
+    if (d.running.load(std::memory_order_acquire)) {
+        if (err) *err = "引擎已在运行";
+        return false;
+    }
+
+    // 清理上一次运行可能残留的线程/后端（幂等）。
+    d.stop_threads();
+
+    d.stop.store(false, std::memory_order_release);
+    d.overlay_visible.store(true, std::memory_order_release);
+    d.strafe_reload.store(false, std::memory_order_release);
+    d.hotkey_suppressed.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(d.status_mu);
+        d.status = Status{};
+    }
+
+    d.exe_dir = config::exe_dir();
+    d.store_config(initial_config);
+    // 抓屏线程先于 aim 线程启动：持续抓帧/回读，aim 线程只消费最新帧。
+    d.capture_feed = std::make_unique<apex::CaptureFeed>();
+    d.capture_feed->set_fov_radius(static_cast<float>(d.config_snapshot()->fov_radius_px));
+    d.capture_feed->start();
+
+    // 启动身法线程前读取初始键位映射（autoexec.cfg 相对 exe 目录 / 绝对路径）。
+    {
+        const ConfigPtr cfgp = d.config_snapshot();
+        std::string km_err;
+        apex::KeyMap km =
+            strafe::load_autoexec(config::resolve_path(d.exe_dir, cfgp->strafe_cfg_path), km_err);
+        {
+            std::lock_guard<std::mutex> lk(d.keymap_mu);
+            d.keymap = km;
+        }
+        d.applied_strafe_cfg_path = cfgp->strafe_cfg_path;
+        strafe::StrafeOptions strafe_opts;
+        strafe_opts.enabled = cfgp->strafe_enabled;
+        strafe_opts.log_path = strafe_emit_log_path();
+        d.controller = std::make_unique<strafe::StrafeController>(km, &d.router, strafe_opts);
+        d.update_status([&](Status& s) {
+            s.strafe_error = km_err;
+            s.keymap_bindings = static_cast<int>(km.vk_to_dirs.size());
+            s.strafe_enabled = cfgp->strafe_enabled;
+            s.strafe_directions.clear();
+            s.strafe_injected_keys.clear();
+            s.strafe_lurch_active = false;
+            s.strafe_lurch_phase_down = false;
+            s.strafe_turbo_jump_active = false;
+            s.strafe_turbo_jump_phase_down = false;
+        });
+    }
+
+    d.running.store(true, std::memory_order_release);
+    try {
+        d.aim_thread = std::thread([&d] { d.aim_main(); });
+        d.strafe_hook_thread = std::thread([&d] { d.strafe_hook_main(); });
+        d.strafe_tick_thread = std::thread([&d] {
+            if (d.controller) d.controller->run();
+        });
+        d.output_thread = std::thread([&d] { d.output_main(); });
+    } catch (const std::exception& e) {
+        d.stop_threads();
+        if (err) *err = std::string("创建工作线程失败: ") + e.what();
+        return false;
+    }
+
+    d.update_status([](Status& s) { s.running = true; });
+    if (err) err->clear();
+    return true;
+}
+
+void Engine::stop() {
+    if (!impl_) return;
+    impl_->stop_threads();
+}
+
+bool Engine::running() const noexcept { return impl_->running.load(std::memory_order_acquire); }
+
+void Engine::set_config(const config::AppConfig& cfg) { impl_->store_config(cfg); }
+
+Engine::ConfigPtr Engine::config() const { return impl_->config_snapshot(); }
+
+Status Engine::status() const {
+    Status out;
+    {
+        std::lock_guard<std::mutex> lk(impl_->status_mu);
+        out = impl_->status;
+    }
+    out.running = impl_->running.load(std::memory_order_acquire);
+    out.overlay_visible = impl_->overlay_visible.load(std::memory_order_acquire);
+    if (impl_->router.has_backend()) {
+        out.backend_kind = kind_text(impl_->router.active_kind());
+    } else {
+        const ConfigPtr cfgp = impl_->config_snapshot();
+        out.backend_kind = cfgp->output_backend;
+    }
+    out.backend_ready = impl_->router.ready();
+    out.backend_status = impl_->router.status();
+    return out;
+}
+
+apex::KeyMap Engine::keymap() const {
+    std::lock_guard<std::mutex> lk(impl_->keymap_mu);
+    return impl_->keymap;
+}
+
+void Engine::request_strafe_reload() { impl_->strafe_reload.store(true, std::memory_order_release); }
+
+void Engine::toggle_overlay() {
+    impl_->overlay_visible.store(!impl_->overlay_visible.load(std::memory_order_acquire),
+                                 std::memory_order_release);
+}
+
+void Engine::set_overlay_visible(bool visible) {
+    impl_->overlay_visible.store(visible, std::memory_order_release);
+}
+
+bool Engine::overlay_visible() const noexcept {
+    return impl_->overlay_visible.load(std::memory_order_acquire);
+}
+
+void Engine::set_hotkey_capture(bool capturing) {
+    impl_->hotkey_suppressed.store(capturing, std::memory_order_release);
+}
+
+}  // namespace engine
