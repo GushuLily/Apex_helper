@@ -29,45 +29,68 @@ use eframe::egui;
 
 // ---------------------------------------------------------------- 工具
 
-/// 表单行：标签 + DragValue（数值参数的主编辑方式：可拖、可输入、有范围）。
+/// 表单行：标签左、控件右（固定控件宽度，适配固定窗宽的双栏布局）。
 macro_rules! row_num {
-    ($ui:expr, $label:expr, $value:expr, $range:expr) => {
-        $ui.label($label);
-        $ui.add(egui::DragValue::new($value).range($range));
-    };
-    ($ui:expr, $label:expr, $value:expr, $range:expr, speed $speed:expr) => {
-        $ui.label($label);
-        $ui.add(egui::DragValue::new($value).range($range).speed($speed));
-    };
+    ($ui:expr, $label:expr, $value:expr, $range:expr) => {{
+        $ui.horizontal(|ui| {
+            ui.label($label);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add(
+                    egui::DragValue::new($value)
+                        .range($range)
+                        .min_size(egui::vec2(120.0, 0.0)),
+                );
+            });
+        });
+    }};
+    ($ui:expr, $label:expr, $value:expr, $range:expr, speed $speed:expr) => {{
+        $ui.horizontal(|ui| {
+            ui.label($label);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add(
+                    egui::DragValue::new($value)
+                        .range($range)
+                        .speed($speed)
+                        .min_size(egui::vec2(120.0, 0.0)),
+                );
+            });
+        });
+    }};
 }
 
-/// 表单行：标签 + 单行文本。
+/// 表单行：标签左、单行文本右。
 macro_rules! row_text {
-    ($ui:expr, $label:expr, $value:expr) => {
-        $ui.label($label);
-        $ui.add(
-            egui::TextEdit::singleline($value)
-                .desired_width(f32::INFINITY)
-                .hint_text($label),
-        );
-    };
+    ($ui:expr, $label:expr, $value:expr) => {{
+        $ui.horizontal(|ui| {
+            ui.label($label);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add(
+                    egui::TextEdit::singleline($value)
+                        .desired_width(220.0)
+                        .hint_text($label),
+                );
+            });
+        });
+    }};
 }
 
-/// 表单行：标签 + 下拉框。
+/// 表单行：标签左、下拉框右。
 macro_rules! row_combo {
-    ($ui:expr, $id:expr, $label:expr, $value:expr, $options:expr) => {
-        $ui.label($label);
-        {
-            let current = $value.as_str();
-            egui::ComboBox::from_id_salt($id)
-                .selected_text(current)
-                .show_ui($ui, |ui| {
-                    for option in $options {
-                        ui.selectable_value($value, option.to_string(), option);
-                    }
-                });
-        }
-    };
+    ($ui:expr, $id:expr, $label:expr, $value:expr, $options:expr) => {{
+        $ui.horizontal(|ui| {
+            ui.label($label);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                egui::ComboBox::from_id_salt($id)
+                    .selected_text($value.as_str())
+                    .width(120.0)
+                    .show_ui(ui, |ui| {
+                        for option in $options {
+                            ui.selectable_value($value, option.to_string(), option);
+                        }
+                    });
+            });
+        });
+    }};
 }
 
 fn grab_label(v: f64) -> String {
@@ -368,7 +391,11 @@ impl AimApp {
             last_status_poll: Instant::now(),
             last_error: error,
             notice: None,
-            tab: 0,
+            tab: std::env::var("THREAD_AIM_TAB")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(0)
+                .min(3),
         };
         tray::init(&cc.egui_ctx);
         // 自动化/测试钩子：THREAD_AIM_AUTOSTART=1 → 启动即开始引擎
@@ -662,487 +689,448 @@ impl eframe::App for AimApp {
 // ---------------------------------------------------------------- 页签内容
 
 impl AimApp {
-    /// 瞄准页：触发、吸附手感、中心左键跟随、横移补偿。
+    /// 瞄准页：触发、吸附手感、中心左键跟随、横移补偿（固定窗宽双栏适配）。
     fn aim_page(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.label(
-                "吸附曲线：距离越近 move 越大（上限 AIM_STICK_MAX），越远越接近 0。\n\
-                 真正动鼠标需要：游戏窗口在前台且标题含关键字 + 光标隐藏 + 按住触发键。",
-            );
-            ui.add_space(6.0);
-
-            ui.group(|ui| {
-                ui.heading("吸附手感");
-                egui::Grid::new("aim_grid")
-                    .num_columns(2)
-                    .spacing([16.0, 6.0])
-                    .show(ui, |ui| {
-                        row_combo!(
-                            ui,
-                            "trigger_button",
-                            "TRIGGER_BUTTON（主触发）",
-                            &mut self.cfg.trigger_button,
-                            ["left", "right", "side1", "side2", "none"]
-                        );
-                        ui.end_row();
-                        row_num!(
-                            ui,
-                            "AIM_STICK_MAX（近距离吸附 px）",
-                            &mut self.cfg.aim_stick_max,
-                            1.0..=100.0,
-                            speed 0.5
-                        );
-                        ui.end_row();
-                        row_num!(
-                            ui,
-                            "AIM_STICK_RANGE（衰减范围 px）",
-                            &mut self.cfg.aim_stick_range,
-                            1.0..=500.0,
-                            speed 1.0
-                        );
-                        ui.end_row();
-                        row_num!(
-                            ui,
-                            "GAME_FOV",
-                            &mut self.cfg.game_fov,
-                            60.0..=150.0,
-                            speed 0.5
-                        );
-                        ui.end_row();
-                        row_num!(
-                            ui,
-                            "GAME_SENSITIVITY",
-                            &mut self.cfg.game_sensitivity,
-                            0.1..=10.0,
-                            speed 0.05
-                        );
-                        ui.end_row();
-                        row_num!(
-                            ui,
-                            "Y_MOVEMENT_SCALE",
-                            &mut self.cfg.y_movement_scale,
-                            0.1..=4.0,
-                            speed 0.05
-                        );
-                        ui.end_row();
-                        ui.checkbox(
-                            &mut self.cfg.key_strafe_mouse_enabled,
-                            "KEY_STRAFE_MOUSE_ENABLED（A/D 横移补偿）",
-                        );
-                        ui.end_row();
-                        row_num!(
-                            ui,
-                            "KEY_STRAFE_MOUSE_MOVE_PX",
-                            &mut self.cfg.key_strafe_mouse_move_px,
-                            1.0..=30.0,
-                            speed 0.5
-                        );
-                        ui.end_row();
-                    });
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), 0.0),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |left| {
+                left.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                left.set_width(left.available_width());
+                left.group(|ui| {
+                    ui.heading("吸附手感");
+                    row_combo!(
+                        ui,
+                        "trigger_button",
+                        "TRIGGER_BUTTON（主触发）",
+                        &mut self.cfg.trigger_button,
+                        ["left", "right", "side1", "side2", "none"]
+                    );
+                    row_num!(
+                        ui,
+                        "AIM_STICK_MAX（近距离吸附 px）",
+                        &mut self.cfg.aim_stick_max,
+                        1.0..=100.0,
+                        speed 0.5
+                    );
+                    row_num!(
+                        ui,
+                        "AIM_STICK_RANGE（衰减范围 px）",
+                        &mut self.cfg.aim_stick_range,
+                        1.0..=500.0,
+                        speed 1.0
+                    );
+                    row_num!(ui, "GAME_FOV", &mut self.cfg.game_fov, 60.0..=150.0, speed 0.5);
+                    row_num!(
+                        ui,
+                        "GAME_SENSITIVITY",
+                        &mut self.cfg.game_sensitivity,
+                        0.1..=10.0,
+                        speed 0.05
+                    );
+                    row_num!(
+                        ui,
+                        "Y_MOVEMENT_SCALE",
+                        &mut self.cfg.y_movement_scale,
+                        0.1..=4.0,
+                        speed 0.05
+                    );
+                    ui.checkbox(
+                        &mut self.cfg.key_strafe_mouse_enabled,
+                        "KEY_STRAFE_MOUSE_ENABLED（A/D 横移补偿）",
+                    );
+                    row_num!(
+                        ui,
+                        "KEY_STRAFE_MOUSE_MOVE_PX",
+                        &mut self.cfg.key_strafe_mouse_move_px,
+                        1.0..=30.0,
+                        speed 0.5
+                    );
+                });
             });
 
-            ui.group(|ui| {
-                ui.heading("中心左键跟随");
-                egui::Grid::new("center_click_grid")
-                    .num_columns(2)
-                    .spacing([16.0, 6.0])
-                    .show(ui, |ui| {
-                        row_combo!(
-                            ui,
-                            "trigger_button1",
-                            "TRIGGER_BUTTON1（中心左键）",
-                            &mut self.cfg.trigger_button1,
-                            ["side2", "side1", "left", "right", "none"]
-                        );
-                        ui.end_row();
-                        row_num!(
-                            ui,
-                            "CENTER_CLICK_HOLD_MS",
-                            &mut self.cfg.center_click_hold_ms,
-                            0..=500i32
-                        );
-                        ui.end_row();
-                        row_num!(
-                            ui,
-                            "CENTER_CLICK_WIDTH_PERCENT",
-                            &mut self.cfg.center_click_width_percent,
-                            10..=100i32
-                        );
-                        ui.end_row();
-                        ui.checkbox(
-                            &mut self.cfg.center_click_aim_enabled,
-                            "CENTER_CLICK_AIM_ENABLED（中心左键跟随）",
-                        );
-                        ui.end_row();
-                    });
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), 0.0),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |right| {
+                right.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                right.set_width(right.available_width());
+                right.group(|ui| {
+                    ui.heading("中心左键跟随");
+                    row_combo!(
+                        ui,
+                        "trigger_button1",
+                        "TRIGGER_BUTTON1（中心左键）",
+                        &mut self.cfg.trigger_button1,
+                        ["side2", "side1", "left", "right", "none"]
+                    );
+                    row_num!(
+                        ui,
+                        "CENTER_CLICK_HOLD_MS",
+                        &mut self.cfg.center_click_hold_ms,
+                        0..=500i32
+                    );
+                    row_num!(
+                        ui,
+                        "CENTER_CLICK_WIDTH_PERCENT",
+                        &mut self.cfg.center_click_width_percent,
+                        10..=100i32
+                    );
+                    ui.checkbox(
+                        &mut self.cfg.center_click_aim_enabled,
+                        "CENTER_CLICK_AIM_ENABLED（中心左键跟随）",
+                    );
+                });
+                right.group(|ui| {
+                    ui.heading("说明");
+                    ui.label(
+                        "吸附曲线：距离越近 move 越大（上限 AIM_STICK_MAX），\n\
+                         越远越接近 0。\n\
+                         真正动鼠标需要：游戏窗口在前台且标题含关键字 +\n\
+                         光标隐藏 + 按住触发键。",
+                    );
+                });
             });
         });
     }
 
-    /// 身法页：总开关与按键、lurch 顿挫、turbo 跳。
+    /// 身法页：总开关与按键、lurch 顿挫、turbo 跳（固定窗宽双栏适配）。
     fn strafe_page(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.label(
-                "STRAFE_KEY_MODE=cfg：由本程序合成 WASD/对角键（配合游戏绑定 U/Y/I/H 等），\n\
-                 wasd：不合成方向键，只做 lurch 顿挫与 turbo 跳。\n\
-                 键名写法与 TRIGGER_BUTTON 一致（left/right/side1/side2/字母/数字/功能键）。",
-            );
-            ui.add_space(6.0);
-
-            ui.group(|ui| {
-                ui.heading("总开关与按键");
-                egui::Grid::new("strafe_master_grid")
-                    .num_columns(2)
-                    .spacing([16.0, 6.0])
-                    .show(ui, |ui| {
-                        ui.checkbox(
-                            &mut self.cfg.strafe_helper_enabled,
-                            "STRAFE_HELPER_ENABLED（启用身法助手线程）",
-                        );
-                        ui.end_row();
-                        row_combo!(
-                            ui,
-                            "strafe_key_mode",
-                            "STRAFE_KEY_MODE",
-                            &mut self.cfg.strafe_key_mode,
-                            ["cfg", "wasd"]
-                        );
-                        ui.end_row();
-                        row_text!(ui, "STRAFE_START_HOTKEY（开）", &mut self.cfg.strafe_start_hotkey);
-                        ui.end_row();
-                        row_text!(ui, "STRAFE_STOP_HOTKEY（关）", &mut self.cfg.strafe_stop_hotkey);
-                        ui.end_row();
-                        row_num!(
-                            ui,
-                            "STRAFE_DIRECTION_DEBOUNCE_MS",
-                            &mut self.cfg.strafe_direction_debounce_ms,
-                            0..=200i32
-                        );
-                        ui.end_row();
-                    });
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), 0.0),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |left| {
+                left.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                left.set_width(left.available_width());
+                left.group(|ui| {
+                    ui.heading("总开关与按键");
+                    ui.checkbox(
+                        &mut self.cfg.strafe_helper_enabled,
+                        "STRAFE_HELPER_ENABLED（启用身法助手线程）",
+                    );
+                    row_combo!(
+                        ui,
+                        "strafe_key_mode",
+                        "STRAFE_KEY_MODE",
+                        &mut self.cfg.strafe_key_mode,
+                        ["cfg", "wasd"]
+                    );
+                    row_text!(ui, "STRAFE_START_HOTKEY（开）", &mut self.cfg.strafe_start_hotkey);
+                    row_text!(ui, "STRAFE_STOP_HOTKEY（关）", &mut self.cfg.strafe_stop_hotkey);
+                    row_num!(
+                        ui,
+                        "STRAFE_DIRECTION_DEBOUNCE_MS",
+                        &mut self.cfg.strafe_direction_debounce_ms,
+                        0..=200i32
+                    );
+                });
+                left.group(|ui| {
+                    ui.heading("lurch 急停顿挫");
+                    ui.checkbox(&mut self.cfg.strafe_lurch_enabled, "STRAFE_LURCH_ENABLED");
+                    row_text!(
+                        ui,
+                        "STRAFE_LURCH_TRIGGER（触发键）",
+                        &mut self.cfg.strafe_lurch_trigger
+                    );
+                    row_num!(
+                        ui,
+                        "STRAFE_LURCH_START_DELAY_MS",
+                        &mut self.cfg.strafe_lurch_start_delay_ms,
+                        0..=2000i32
+                    );
+                    row_num!(
+                        ui,
+                        "STRAFE_LURCH_DELAY_MS（循环间隔）",
+                        &mut self.cfg.strafe_lurch_delay_ms,
+                        0..=500i32
+                    );
+                    row_num!(
+                        ui,
+                        "STRAFE_LURCH_DOWN_MS（按下时长）",
+                        &mut self.cfg.strafe_lurch_down_ms,
+                        0..=500i32
+                    );
+                    row_num!(
+                        ui,
+                        "STRAFE_LURCH_TRAIL_MS（松键余韵）",
+                        &mut self.cfg.strafe_lurch_trail_ms,
+                        0..=500i32
+                    );
+                });
             });
 
-            ui.group(|ui| {
-                ui.heading("lurch 急停顿挫");
-                egui::Grid::new("strafe_lurch_grid")
-                    .num_columns(2)
-                    .spacing([16.0, 6.0])
-                    .show(ui, |ui| {
-                        ui.checkbox(
-                            &mut self.cfg.strafe_lurch_enabled,
-                            "STRAFE_LURCH_ENABLED",
-                        );
-                        ui.end_row();
-                        row_text!(
-                            ui,
-                            "STRAFE_LURCH_TRIGGER（触发键）",
-                            &mut self.cfg.strafe_lurch_trigger
-                        );
-                        ui.end_row();
-                        row_num!(
-                            ui,
-                            "STRAFE_LURCH_START_DELAY_MS",
-                            &mut self.cfg.strafe_lurch_start_delay_ms,
-                            0..=2000i32
-                        );
-                        ui.end_row();
-                        row_num!(
-                            ui,
-                            "STRAFE_LURCH_DELAY_MS（循环间隔）",
-                            &mut self.cfg.strafe_lurch_delay_ms,
-                            0..=500i32
-                        );
-                        ui.end_row();
-                        row_num!(
-                            ui,
-                            "STRAFE_LURCH_DOWN_MS（按下时长）",
-                            &mut self.cfg.strafe_lurch_down_ms,
-                            0..=500i32
-                        );
-                        ui.end_row();
-                        row_num!(
-                            ui,
-                            "STRAFE_LURCH_TRAIL_MS（松键余韵）",
-                            &mut self.cfg.strafe_lurch_trail_ms,
-                            0..=500i32
-                        );
-                        ui.end_row();
-                    });
-            });
-
-            ui.group(|ui| {
-                ui.heading("turbo 跳（含帮蹲/近战）");
-                egui::Grid::new("strafe_turbo_grid")
-                    .num_columns(2)
-                    .spacing([16.0, 6.0])
-                    .show(ui, |ui| {
-                        ui.checkbox(
-                            &mut self.cfg.strafe_turbo_jump_enabled,
-                            "STRAFE_TURBO_JUMP_ENABLED",
-                        );
-                        ui.end_row();
-                        row_text!(ui, "STRAFE_TURBO_JUMP_KEY", &mut self.cfg.strafe_turbo_jump_key);
-                        ui.end_row();
-                        row_num!(
-                            ui,
-                            "STRAFE_TURBO_JUMP_START_DELAY_MS",
-                            &mut self.cfg.strafe_turbo_jump_start_delay_ms,
-                            0..=2000i32
-                        );
-                        ui.end_row();
-                        row_num!(
-                            ui,
-                            "STRAFE_TURBO_JUMP_DELAY_MS（循环间隔）",
-                            &mut self.cfg.strafe_turbo_jump_delay_ms,
-                            0..=500i32
-                        );
-                        ui.end_row();
-                        row_num!(
-                            ui,
-                            "STRAFE_TURBO_JUMP_DOWN_MS（按下时长）",
-                            &mut self.cfg.strafe_turbo_jump_down_ms,
-                            0..=500i32
-                        );
-                        ui.end_row();
-                        ui.checkbox(
-                            &mut self.cfg.strafe_turbo_jump_crouch_enabled,
-                            "STRAFE_TURBO_JUMP_CROUCH_ENABLED（帮蹲）",
-                        );
-                        ui.end_row();
-                        ui.checkbox(
-                            &mut self.cfg.strafe_turbo_melee_enabled,
-                            "STRAFE_TURBO_MELEE_ENABLED（近战 V）",
-                        );
-                        ui.end_row();
-                        row_num!(
-                            ui,
-                            "STRAFE_TURBO_MELEE_START_DELAY_MS",
-                            &mut self.cfg.strafe_turbo_melee_start_delay_ms,
-                            0..=2000i32
-                        );
-                        ui.end_row();
-                    });
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), 0.0),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |right| {
+                right.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                right.set_width(right.available_width());
+                right.group(|ui| {
+                    ui.heading("turbo 跳（含帮蹲/近战）");
+                    ui.checkbox(
+                        &mut self.cfg.strafe_turbo_jump_enabled,
+                        "STRAFE_TURBO_JUMP_ENABLED",
+                    );
+                    row_text!(ui, "STRAFE_TURBO_JUMP_KEY", &mut self.cfg.strafe_turbo_jump_key);
+                    row_num!(
+                        ui,
+                        "STRAFE_TURBO_JUMP_START_DELAY_MS",
+                        &mut self.cfg.strafe_turbo_jump_start_delay_ms,
+                        0..=2000i32
+                    );
+                    row_num!(
+                        ui,
+                        "STRAFE_TURBO_JUMP_DELAY_MS（循环间隔）",
+                        &mut self.cfg.strafe_turbo_jump_delay_ms,
+                        0..=500i32
+                    );
+                    row_num!(
+                        ui,
+                        "STRAFE_TURBO_JUMP_DOWN_MS（按下时长）",
+                        &mut self.cfg.strafe_turbo_jump_down_ms,
+                        0..=500i32
+                    );
+                    ui.checkbox(
+                        &mut self.cfg.strafe_turbo_jump_crouch_enabled,
+                        "STRAFE_TURBO_JUMP_CROUCH_ENABLED（帮蹲）",
+                    );
+                    ui.checkbox(
+                        &mut self.cfg.strafe_turbo_melee_enabled,
+                        "STRAFE_TURBO_MELEE_ENABLED（近战 V）",
+                    );
+                    row_num!(
+                        ui,
+                        "STRAFE_TURBO_MELEE_START_DELAY_MS",
+                        &mut self.cfg.strafe_turbo_melee_start_delay_ms,
+                        0..=2000i32
+                    );
+                });
+                right.group(|ui| {
+                    ui.heading("说明");
+                    ui.label(
+                        "STRAFE_KEY_MODE=cfg：由本程序合成 WASD/对角键\n\
+                         （配合游戏绑定 U/Y/I/H 等）；\n\
+                         wasd：不合成方向键，只做 lurch 顿挫与 turbo 跳。\n\
+                         键名写法与 TRIGGER_BUTTON 一致\n\
+                         （left/right/side1/side2/字母/数字/功能键）。",
+                    );
+                });
             });
         });
     }
 
-    /// 检测页：类别阈值、框内瞄准点、目标筛选、FOV 限制。
+    /// 检测页：类别阈值、框内瞄准点、目标筛选、FOV 限制（固定窗宽双栏适配）。
     fn detect_page(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.group(|ui| {
-                ui.heading("检测与目标");
-                egui::Grid::new("detect_grid")
-                    .num_columns(2)
-                    .spacing([16.0, 6.0])
-                    .show(ui, |ui| {
-                        row_num!(ui, "TARGET（类别 id）", &mut self.cfg.target, 0..=80i32);
-                        ui.end_row();
-                        row_num!(
-                            ui,
-                            "CONF_T（置信度阈值）",
-                            &mut self.cfg.conf_t,
-                            0.01..=0.95,
-                            speed 0.01
-                        );
-                        ui.end_row();
-                        row_num!(
-                            ui,
-                            "IOU_T（NMS 阈值）",
-                            &mut self.cfg.iou_t,
-                            0.05..=0.95,
-                            speed 0.01
-                        );
-                        ui.end_row();
-                        row_num!(
-                            ui,
-                            "POST_X（框内瞄准点）",
-                            &mut self.cfg.post_x,
-                            0.0..=1.0,
-                            speed 0.01
-                        );
-                        ui.end_row();
-                        row_num!(
-                            ui,
-                            "POST_Y（框内瞄准点）",
-                            &mut self.cfg.post_y,
-                            0.0..=1.0,
-                            speed 0.01
-                        );
-                        ui.end_row();
-                        row_combo!(
-                            ui,
-                            "target_select",
-                            "TARGET_SELECT",
-                            &mut self.cfg.target_select,
-                            ["nearest", "largest"]
-                        );
-                        ui.end_row();
-                        row_num!(
-                            ui,
-                            "FOV_LIMIT（0=不限）",
-                            &mut self.cfg.fov_limit,
-                            0.0..=2000.0,
-                            speed 5.0
-                        );
-                        ui.end_row();
-                        row_num!(
-                            ui,
-                            "FOV_LIMIT_ADS（0=沿用）",
-                            &mut self.cfg.fov_limit_ads,
-                            0.0..=2000.0,
-                            speed 5.0
-                        );
-                        ui.end_row();
-                    });
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), 0.0),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |left| {
+                left.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                left.set_width(left.available_width());
+                left.group(|ui| {
+                    ui.heading("检测与目标");
+                    row_num!(ui, "TARGET（类别 id）", &mut self.cfg.target, 0..=80i32);
+                    row_num!(
+                        ui,
+                        "CONF_T（置信度阈值）",
+                        &mut self.cfg.conf_t,
+                        0.01..=0.95,
+                        speed 0.01
+                    );
+                    row_num!(
+                        ui,
+                        "IOU_T（NMS 阈值）",
+                        &mut self.cfg.iou_t,
+                        0.05..=0.95,
+                        speed 0.01
+                    );
+                    row_num!(
+                        ui,
+                        "POST_X（框内瞄准点）",
+                        &mut self.cfg.post_x,
+                        0.0..=1.0,
+                        speed 0.01
+                    );
+                    row_num!(
+                        ui,
+                        "POST_Y（框内瞄准点）",
+                        &mut self.cfg.post_y,
+                        0.0..=1.0,
+                        speed 0.01
+                    );
+                    row_combo!(
+                        ui,
+                        "target_select",
+                        "TARGET_SELECT",
+                        &mut self.cfg.target_select,
+                        ["nearest", "largest"]
+                    );
+                    row_num!(
+                        ui,
+                        "FOV_LIMIT（0=不限）",
+                        &mut self.cfg.fov_limit,
+                        0.0..=2000.0,
+                        speed 5.0
+                    );
+                    row_num!(
+                        ui,
+                        "FOV_LIMIT_ADS（0=沿用）",
+                        &mut self.cfg.fov_limit_ads,
+                        0.0..=2000.0,
+                        speed 5.0
+                    );
+                });
+            });
+
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), 0.0),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |right| {
+                right.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                right.set_width(right.available_width());
+                right.group(|ui| {
+                    ui.heading("说明");
+                    ui.label(
+                        "TARGET：模型输出的类别 id。\n\
+                         CONF_T / IOU_T：置信度阈值与 NMS 去重阈值。\n\
+                         POST_X / POST_Y：框内瞄准点（0..1 归一坐标）。\n\
+                         TARGET_SELECT：nearest=离屏幕中心最近，\n\
+                         largest=框面积最大。\n\
+                         FOV_LIMIT：瞄准半径像素上限（0=不限）；\n\
+                         FOV_LIMIT_ADS 为开镜时的上限（0=沿用前者）。",
+                    );
+                });
             });
         });
     }
 
-    /// 系统页：模型、屏幕抓屏、输出后端、窗口门控。
+    /// 系统页：模型、屏幕抓屏、输出后端、窗口门控（固定窗宽双栏适配）。
     fn system_page(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.group(|ui| {
-                ui.heading("模型与推理");
-                ui.label("MODEL_PATH（相对配置目录或绝对路径）：");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.cfg.model_path)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("例如 Apex.onnx"),
-                );
-                if ui.button("浏览…（选择 .onnx 换模型）").clicked() {
-                    self.pick_model();
-                }
-                ui.add_space(4.0);
-                egui::Grid::new("model_grid")
-                    .num_columns(2)
-                    .spacing([10.0, 6.0])
-                    .show(ui, |ui| {
-                        row_combo!(
-                            ui,
-                            "execution_provider",
-                            "EXECUTION_PROVIDER",
-                            &mut self.cfg.execution_provider,
-                            ["auto", "directml", "cpu"]
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), 0.0),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |left| {
+                left.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                left.set_width(left.available_width());
+                left.group(|ui| {
+                    ui.heading("模型与推理");
+                    ui.label("MODEL_PATH（相对配置目录或绝对路径）：");
+                    ui.horizontal(|ui| {
+                        let btn_w = 70.0;
+                        let w = (ui.available_width() - btn_w - 8.0).max(120.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.cfg.model_path)
+                                .desired_width(w)
+                                .hint_text("例如 Apex.onnx"),
                         );
-                        ui.end_row();
-                        row_text!(ui, "MODEL_TYPE", &mut self.cfg.model_type);
-                        ui.end_row();
-                        ui.checkbox(&mut self.cfg.input_255, "INPUT_255（输入 0..255）");
-                        ui.end_row();
-                        row_num!(
-                            ui,
-                            "DML_DEVICE_ID",
-                            &mut self.cfg.dml_device_id,
-                            0..=16u32
-                        );
-                        ui.end_row();
-                        row_num!(
-                            ui,
-                            "OUTPUT_INDEX（显示器）",
-                            &mut self.cfg.output_index,
-                            0..=16u32
-                        );
-                        ui.end_row();
-                    });
-                ui.label("提示：EXECUTION_PROVIDER=auto 时优先 DirectML，\n不可用则回退 CPU 并警告。");
-            });
-
-            ui.group(|ui| {
-                ui.heading("屏幕与抓屏");
-                egui::Grid::new("screen_grid")
-                    .num_columns(2)
-                    .spacing([16.0, 6.0])
-                    .show(ui, |ui| {
-                        row_num!(ui, "SCREEN_X", &mut self.cfg.screen_x, 720..=7680i32);
-                        ui.end_row();
-                        row_num!(ui, "SCREEN_Y", &mut self.cfg.screen_y, 400..=4320i32);
-                        ui.end_row();
-                        row_num!(
-                            ui,
-                            "FPS_LIMIT（0=不限）",
-                            &mut self.cfg.fps_limit,
-                            0.0..=360.0,
-                            speed 1.0
-                        );
-                        ui.end_row();
-                        ui.label("GRAB_SIZE_SCALE");
-                        {
-                            let current = grab_label(self.cfg.grab_size_scale);
-                            egui::ComboBox::from_id_salt("grab_size_scale")
-                                .selected_text(&current)
-                                .show_ui(ui, |ui| {
-                                    for value in [0.75f64, 1.0, 1.5, 2.0] {
-                                        ui.selectable_value(
-                                            &mut self.cfg.grab_size_scale,
-                                            value,
-                                            grab_label(value),
-                                        );
-                                    }
-                                });
+                        ui.add_space(8.0);
+                        if ui.button("浏览…").on_hover_text("选择 .onnx 换模型").clicked() {
+                            self.pick_model();
                         }
-                        ui.end_row();
-                        row_num!(
-                            ui,
-                            "MIN_MOVE_PX（最小移动死区）",
-                            &mut self.cfg.min_move_px,
-                            0.0..=20.0,
-                            speed 0.1
-                        );
-                        ui.end_row();
                     });
+                    row_combo!(
+                        ui,
+                        "execution_provider",
+                        "EXECUTION_PROVIDER",
+                        &mut self.cfg.execution_provider,
+                        ["auto", "directml", "cpu"]
+                    );
+                    row_text!(ui, "MODEL_TYPE", &mut self.cfg.model_type);
+                    ui.checkbox(&mut self.cfg.input_255, "INPUT_255（输入 0..255）");
+                    row_num!(ui, "DML_DEVICE_ID", &mut self.cfg.dml_device_id, 0..=16u32);
+                    row_num!(ui, "OUTPUT_INDEX（显示器）", &mut self.cfg.output_index, 0..=16u32);
+                    ui.label("提示：EXECUTION_PROVIDER=auto 时优先 DirectML，\n不可用则回退 CPU 并警告。");
+                });
+                left.group(|ui| {
+                    ui.heading("窗口门控");
+                    row_text!(
+                        ui,
+                        "FOREGROUND_WINDOW_KEYWORD",
+                        &mut self.cfg.foreground_window_keyword
+                    );
+                });
             });
 
-            ui.group(|ui| {
-                ui.heading("输出后端");
-                egui::Grid::new("output_grid")
-                    .num_columns(2)
-                    .spacing([10.0, 6.0])
-                    .show(ui, |ui| {
-                        row_combo!(
-                            ui,
-                            "output_backend",
-                            "OUTPUT_BACKEND",
-                            &mut self.cfg.output_backend,
-                            ["sendinput", "kmnet", "hybrid"]
-                        );
-                        ui.end_row();
-                        row_text!(ui, "KMNET_IP", &mut self.cfg.kmnet_ip);
-                        ui.end_row();
-                        row_text!(ui, "KMNET_PORT", &mut self.cfg.kmnet_port);
-                        ui.end_row();
-                        row_text!(ui, "KMNET_MAC", &mut self.cfg.kmnet_mac);
-                        ui.end_row();
-                        ui.checkbox(
-                            &mut self.cfg.kmnet_encrypted,
-                            "KMNET_ENCRYPTED（XXTEA 加密包）",
-                        );
-                        ui.end_row();
-                        row_num!(
-                            ui,
-                            "KMNET_MONITOR_PORT（0=随机）",
-                            &mut self.cfg.kmnet_monitor_port,
-                            0..=65535u32
-                        );
-                        ui.end_row();
-                    });
-                ui.label(
-                    "注意：kmnet/hybrid 启动时与 kmBox 握手（1 秒超时），\nkmBox 未开机或 IP/MAC 不对会报错。\nsendinput 始终可用（本机鼠标事件）。",
-                );
-            });
-
-            ui.group(|ui| {
-                ui.heading("窗口门控");
-                egui::Grid::new("gate_grid")
-                    .num_columns(2)
-                    .spacing([10.0, 6.0])
-                    .show(ui, |ui| {
-                        row_text!(
-                            ui,
-                            "FOREGROUND_WINDOW_KEYWORD",
-                            &mut self.cfg.foreground_window_keyword
-                        );
-                        ui.end_row();
-                    });
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), 0.0),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |right| {
+                right.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                right.set_width(right.available_width());
+                right.group(|ui| {
+                    ui.heading("屏幕与抓屏");
+                    row_num!(ui, "SCREEN_X", &mut self.cfg.screen_x, 720..=7680i32);
+                    row_num!(ui, "SCREEN_Y", &mut self.cfg.screen_y, 400..=4320i32);
+                    row_num!(
+                        ui,
+                        "FPS_LIMIT（0=不限）",
+                        &mut self.cfg.fps_limit,
+                        0.0..=360.0,
+                        speed 1.0
+                    );
+                    {
+                        let current = grab_label(self.cfg.grab_size_scale);
+                        ui.horizontal(|ui| {
+                            ui.label("GRAB_SIZE_SCALE");
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    egui::ComboBox::from_id_salt("grab_size_scale")
+                                        .selected_text(&current)
+                                        .width(120.0)
+                                        .show_ui(ui, |ui| {
+                                            for value in [0.75f64, 1.0, 1.5, 2.0] {
+                                                ui.selectable_value(
+                                                    &mut self.cfg.grab_size_scale,
+                                                    value,
+                                                    grab_label(value),
+                                                );
+                                            }
+                                        });
+                                },
+                            );
+                        });
+                    }
+                    row_num!(
+                        ui,
+                        "MIN_MOVE_PX（最小移动死区）",
+                        &mut self.cfg.min_move_px,
+                        0.0..=20.0,
+                        speed 0.1
+                    );
+                });
+                right.group(|ui| {
+                    ui.heading("输出后端");
+                    row_combo!(
+                        ui,
+                        "output_backend",
+                        "OUTPUT_BACKEND",
+                        &mut self.cfg.output_backend,
+                        ["sendinput", "kmnet", "hybrid"]
+                    );
+                    row_text!(ui, "KMNET_IP", &mut self.cfg.kmnet_ip);
+                    row_text!(ui, "KMNET_PORT", &mut self.cfg.kmnet_port);
+                    row_text!(ui, "KMNET_MAC", &mut self.cfg.kmnet_mac);
+                    ui.checkbox(
+                        &mut self.cfg.kmnet_encrypted,
+                        "KMNET_ENCRYPTED（XXTEA 加密包）",
+                    );
+                    row_num!(
+                        ui,
+                        "KMNET_MONITOR_PORT（0=随机）",
+                        &mut self.cfg.kmnet_monitor_port,
+                        0..=65535u32
+                    );
+                    ui.label(
+                        "注意：kmnet/hybrid 启动时与 kmBox 握手（1 秒超时），\n\
+                         kmBox 未开机或 IP/MAC 不对会报错。\n\
+                         sendinput 始终可用（本机鼠标事件）。",
+                    );
+                });
             });
         });
     }
@@ -1154,7 +1142,8 @@ fn main() -> Result<(), eframe::Error> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1060.0, 720.0])
-            .with_min_inner_size([880.0, 560.0]),
+            // 固定窗宽：各页签按此宽度做双栏适配。
+            .with_resizable(false),
         ..Default::default()
     };
     eframe::run_native(
