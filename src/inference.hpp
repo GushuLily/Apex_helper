@@ -24,6 +24,7 @@
 // 因此使用更严格的“重复框清理”阈值 0.65，仅抑制近重复框，避免整类被二次 NMS 误删。
 #include "types.hpp"
 
+#include <array>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -92,6 +93,29 @@ struct PredictTimings {
     double decode_ms = 0.0;      // 输出张量解码（全部候选框，不含阈值过滤/NMS）
 };
 
+// 零拷贝 GPU 会话宿主：抓屏 DXGI 设备所在适配器的 LUID。提供时 Detector 在同一适配器上创建
+// D3D12 设备 + DML 设备 + 命令队列，并用 OrtDmlApi::SessionOptionsAppendExecutionProvider_DML1
+// 让 ORT 直接使用它们——这样抓屏线程 D3D11 compute 写出的共享缓冲（同进程共享句柄）可在
+// 同一 GPU 上被 DML 直接绑定为模型输入，无需 staging Map / CPU memcpy / 上传。
+struct GpuSessionHost {
+    bool available = false;
+    std::uint64_t adapter_luid = 0;
+};
+
+// 零拷贝 GPU 输入绑定信息（来自抓屏线程的共享缓冲池）。
+//   handles[i] 为 D3D11 共享结构化缓冲句柄（D3D12 OpenSharedHandle 使用，同适配器/同进程）。
+//   buffer_bytes 必须等于 3 * model_size² * sizeof(float)；slot_count <= 8。
+struct GpuInputBinding {
+    bool ready = false;
+    std::uint64_t adapter_luid = 0;
+    std::uint64_t generation = 0;
+    int model_size = 0;
+    bool input_255 = false;
+    int slot_count = 0;
+    int buffer_bytes = 0;
+    std::array<void*, 8> handles{};
+};
+
 // 检测器。创建后需先 init()；析构自动 shutdown()。
 // 线程模型：同一实例不允许并发调用 init/predict/shutdown。
 class Detector {
@@ -111,9 +135,12 @@ public:
     //                    | "cpu"（仅 CPU）；大小写不敏感，其他值报错
     //   dml_device_id  : DirectML 适配器序号（传给 ORT，0 = 默认）
     //   input_255      : true = 网络输入保留 0..255；false = 除以 255 归一化到 [0,1]
+    //   gpu_host       : 非空且 available 时，在同一适配器上建 D3D12+DML 设备并用 DML1 创建会话
+    //                    （零拷贝绑定前提）；该路径失败会退回旧的 DML(device_id) 路径，再失败才回退 CPU。
     // 成功返回 true 且 err 清空；失败返回 false、err 为原因，对象回到未初始化状态。
     bool init(const std::string& model_path, const std::string& provider_pref,
-              int dml_device_id, bool input_255, std::string& err);
+              int dml_device_id, bool input_255, std::string& err,
+              const GpuSessionHost* gpu_host = nullptr);
 
     // 对一帧 BGRA（行主序紧密排列，每像素 4 字节，A 被忽略）做 letterbox + 归一化 +
     // 推理 + 解码，结果写入 out（模型输入像素坐标，未做置信度过滤/NMS，见文件头）。
@@ -122,6 +149,21 @@ public:
     bool predict(const std::uint8_t* bgra, int width, int height,
                  std::vector<Detection>& out, std::string& err,
                  PredictTimings* timings = nullptr);
+
+    // ---- 零拷贝 GPU 输入（仅 DML1/同适配器会话可用；由 aim 线程在 Run 之后 release 抓屏槽位） ----
+    // 绑定共享缓冲：D3D12 OpenSharedHandle → 转为 UNORDERED_ACCESS → DML 分配包装 → OrtValue。
+    // 重新绑定会替换旧绑定；失败时保留旧绑定不变（除非发生了设备/会话重建）。err 说明原因。
+    bool bind_gpu_input(const GpuInputBinding& binding, std::string& err);
+    // 释放 GPU 输入绑定（不销毁会话）。
+    void unbind_gpu_input() noexcept;
+    // 绑定是否就绪（slot_count>0 且会话仍是 DML1）。
+    bool gpu_input_ready() const noexcept;
+    // 当前会话是否具备零拷贝绑定能力（DML1/自有 D3D12 设备）。
+    bool gpu_capable() const noexcept;
+    // 零拷贝输入推理：slot 为绑定时的槽位索引；preprocess_ms 恒为 0（GPU 预处理在抓屏线程，
+    // 计入抓屏分段 gpu_preprocess / cap_acquire）。
+    bool predict_gpu(int slot, std::vector<Detection>& out, std::string& err,
+                     PredictTimings* timings = nullptr);
 
     // 释放会话与缓冲；可重复调用。
     void shutdown();

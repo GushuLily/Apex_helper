@@ -60,6 +60,7 @@ TEST_CASE("config: 默认值") {
     CHECK(c.provider == "auto");
     CHECK(c.dml_device_id == 0);
     CHECK(c.conf_threshold == doctest::Approx(0.5));
+    CHECK(c.target_fps == 240);
 
     CHECK(c.fov_radius_px == doctest::Approx(200.0));
     CHECK(c.aim_strength == doctest::Approx(0.35));
@@ -90,6 +91,7 @@ TEST_CASE("config: 默认值") {
     CHECK(clamped.model_path == c.model_path);
     CHECK(clamped.provider == c.provider);
     CHECK(clamped.conf_threshold == doctest::Approx(c.conf_threshold));
+    CHECK(clamped.target_fps == c.target_fps);
     CHECK(clamped.fov_radius_px == doctest::Approx(c.fov_radius_px));
     CHECK(clamped.aim_strength == doctest::Approx(c.aim_strength));
     CHECK(clamped.smoothing == doctest::Approx(c.smoothing));
@@ -119,6 +121,7 @@ TEST_CASE("config: save -> load 全字段往返一致") {
     in.provider = "cpu";
     in.dml_device_id = 2;
     in.conf_threshold = 0.72;
+    in.target_fps = 300;
 
     in.fov_radius_px = 240.0;
     in.aim_strength = 0.6;
@@ -158,6 +161,7 @@ TEST_CASE("config: save -> load 全字段往返一致") {
     CHECK(body.find("nms_iou") == std::string::npos);
     CHECK(body.find("target_class_priority") == std::string::npos);
     CHECK(body.find("\"aim_strength\"") != std::string::npos);
+    CHECK(body.find("\"target_fps\"") != std::string::npos);
     CHECK(body.find("\"transition_ms\"") != std::string::npos);
     CHECK(body.find("\"lurch_down_ms\"") != std::string::npos);
     CHECK(body.find("\"lurch_up_ms\"") != std::string::npos);
@@ -179,6 +183,7 @@ TEST_CASE("config: save -> load 全字段往返一致") {
     CHECK(out.provider == "cpu");
     CHECK(out.dml_device_id == 2);
     CHECK(out.conf_threshold == doctest::Approx(0.72));
+    CHECK(out.target_fps == 300);
 
     CHECK(out.fov_radius_px == doctest::Approx(240.0));
     CHECK(out.aim_strength == doctest::Approx(0.6));
@@ -310,6 +315,7 @@ TEST_CASE("config: 非法枚举/越界值在加载时被 clamp") {
         "bone_preference": "tail",
         "output_backend": "tcp",
         "conf_threshold": 5.0,
+        "target_fps": 5000,
         "dml_device_id": 99,
         "fov_radius_px": 0.0,
         "aim_strength": 2.0,
@@ -338,6 +344,7 @@ TEST_CASE("config: 非法枚举/越界值在加载时被 clamp") {
     CHECK(c.bone_preference == "head");
     CHECK(c.output_backend == "kmnet");
     CHECK(c.conf_threshold == doctest::Approx(0.99));
+    CHECK(c.target_fps == 500);
     CHECK(c.dml_device_id == 16);
     CHECK(c.fov_radius_px == doctest::Approx(40.0));
     CHECK(c.aim_strength == doctest::Approx(1.0));
@@ -366,6 +373,7 @@ TEST_CASE("config: clamp 处理非有限浮点与非正取值") {
     c.fov_radius_px = std::numeric_limits<double>::quiet_NaN();
     c.trigger_vk = -1;
     c.dml_device_id = -3;
+    c.target_fps = -5;
 
     config::clamp(c);
     CHECK(c.smoothing == doctest::Approx(0.35));
@@ -374,6 +382,7 @@ TEST_CASE("config: clamp 处理非有限浮点与非正取值") {
     CHECK(c.ui_scale == doctest::Approx(1.0));
     CHECK(c.trigger_vk == 0);
     CHECK(c.dml_device_id == 0);
+    CHECK(c.target_fps == 30);
 
     // 下界夹紧。
     c = config::default_config();

@@ -3,8 +3,10 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <utility>
 
 namespace apex {
@@ -16,19 +18,45 @@ double elapsed_ms(Clock::time_point a, Clock::time_point b) {
     return std::chrono::duration<double, std::milli>(b - a).count();
 }
 
+// 没有进入 AcquireNextFrame 的失败（窗口最小化/无效、区域非法、GDI 失败等）短暂让出 CPU。
+constexpr int kIdleSleepMs = 2;
+// PrintWindow 回退没有垂直同步节流：保留约 100Hz 的软节流避免空耗 CPU（与显示节拍无关）。
+constexpr int kFallbackThrottleMs = 8;
+
 }  // namespace
 
 struct CaptureFeed::Impl {
+    enum class SlotState : std::uint8_t { Free, Ready, InUse };
+    enum class PathKind : int { None = 0, Staging, ZeroCopy, Gdi };
+
     mutable std::mutex mu;
     std::condition_variable cv;
     std::thread worker;
     bool stop = false;
     bool has_frame = false;
-    Frame latest;               // 邮箱：最新未消费帧
+    Frame latest;               // CPU 路径：最新未消费帧
     CaptureFeedState st;
     unsigned long long dropped = 0;
     std::atomic<bool> running{false};
     std::atomic<float> fov_radius_px{200.0f};
+
+    // 零拷贝 GPU 输出请求（aim 线程写，抓屏线程读）。
+    std::atomic<int> desired_gpu_model{0};
+    std::atomic<bool> desired_gpu_input_255{false};
+    std::atomic<bool> gpu_output_on{false};
+
+    // GPU 槽位邮箱（受 mu 保护；抓屏线程发布，aim 线程消费/归还）。
+    std::array<SlotState, kMaxGpuSlots> slot_state{};
+    int gpu_latest = -1;
+    GpuFrame gpu_meta;
+    std::uint64_t gpu_gen = 0;
+    CaptureGpuHost host_info;
+    GpuInputPool pool_info;
+
+    // 抓屏线程本地。
+    PathKind last_path = PathKind::None;
+    bool ema_valid = false;
+    Clock::time_point env_at{};
 
     bool stop_requested() {
         std::lock_guard<std::mutex> lk(mu);
@@ -50,9 +78,87 @@ struct CaptureFeed::Impl {
         st.error = std::move(error);
     }
 
+    // 把抓屏适配器/GPU 池/环境诊断同步到共享状态：池 generation 变化时清空 GPU 槽位邮箱。
+    // 只在抓屏线程调用；poll_env 约 1 秒一次（枚举适配器，不每帧做）。
+    void sync_gpu_info(Capture& capture, bool poll_env) {
+        const CaptureGpuHost host = capture.gpu_host();
+        const GpuInputPool pool = capture.gpu_pool();
+        std::string env;
+        const Clock::time_point now = Clock::now();
+        if (poll_env && (env_at.time_since_epoch().count() == 0 ||
+                         now - env_at >= std::chrono::milliseconds(1000))) {
+            env = capture.environment();
+            env_at = now;
+        }
+        std::lock_guard<std::mutex> lk(mu);
+        host_info = host;
+        const bool pool_changed =
+            pool_info.ready != pool.ready || pool_info.generation != pool.generation ||
+            pool_info.model_size != pool.model_size || pool_info.input_255 != pool.input_255 ||
+            pool_info.adapter_luid != pool.adapter_luid ||
+            pool_info.slot_count != pool.slot_count || pool_info.buffer_bytes != pool.buffer_bytes;
+        if (pool_changed) {
+            pool_info = pool;
+            gpu_gen = pool.generation;
+            slot_state.fill(SlotState::Free);
+            gpu_latest = -1;
+            cv.notify_all();
+        }
+        if (!env.empty() && env != st.env) st.env = std::move(env);
+    }
+
+    // 抓屏模式/回退变化同步到状态（init 之后以及每次 acquire 之后调用）。
+    void sync_capture_state(Capture& capture) {
+        const bool fb = capture.using_fallback();
+        const bool dxgi = capture.mode() == Capture::Mode::DesktopDuplication;
+        const std::string mode = fb ? "PrintWindow（回退）"
+                                    : (dxgi ? "DXGI Desktop Duplication" : "未找到 Apex 窗口");
+        const std::string error = fb ? capture.last_error() : std::string();
+        std::lock_guard<std::mutex> lk(mu);
+        if (st.fallback != fb || st.mode != mode || st.error != error || !st.active) {
+            st.apex_found = capture.window() != nullptr;
+            st.active = capture.initialized();
+            st.fallback = fb;
+            st.mode = mode;
+            st.error = error;
+        }
+    }
+
+    // 记录一帧的分段样本：路径切换时 EMA 重置为新样本（避免旧路径字段残留）；
+    // 累计和供引擎按 1s 窗口取差。调用方需持有 mu，并已递增 produced。
+    void record_sample_locked(PathKind path, double acquire, double frame_wait, double gpu_copy,
+                              double map_wait, double memcpy_ms, double gpu_pre) {
+        const bool reset = path != last_path || !ema_valid;
+        auto blend = [reset](double& ema, double sample) {
+            ema = reset ? sample : ema * 0.9 + sample * 0.1;
+        };
+        blend(st.acquire_ms, acquire);
+        blend(st.frame_wait_ms, frame_wait);
+        blend(st.gpu_copy_ms, gpu_copy);
+        blend(st.map_wait_ms, map_wait);
+        blend(st.memcpy_ms, memcpy_ms);
+        blend(st.gpu_preprocess_ms, gpu_pre);
+        last_path = path;
+        ema_valid = true;
+        st.zero_copy = path == PathKind::ZeroCopy;
+        st.path = path == PathKind::ZeroCopy ? "zero-copy"
+                  : path == PathKind::Gdi    ? "gdi"
+                                             : "staging";
+        st.sum_acquire_ms += acquire;
+        st.sum_frame_wait_ms += frame_wait;
+        st.sum_gpu_copy_ms += gpu_copy;
+        st.sum_map_wait_ms += map_wait;
+        st.sum_memcpy_ms += memcpy_ms;
+        st.sum_gpu_preprocess_ms += gpu_pre;
+    }
+
     void worker_main() {
         Capture capture;
         Frame work;
+        bool waiting = false;
+        Clock::time_point wait_start{};
+        auto reset_wait = [&waiting]() { waiting = false; };
+
         for (;;) {
             if (stop_requested()) break;
             capture.set_fov_radius(fov_radius_px.load(std::memory_order_relaxed));
@@ -61,45 +167,181 @@ struct CaptureFeed::Impl {
                 const HWND hwnd = find_apex_window();
                 if (hwnd == nullptr) {
                     set_state(false, false, false, "未找到 Apex 窗口", "");
-                    if (sleep_interruptible(250)) break;
+                    reset_wait();
+                    if (sleep_interruptible(50)) break;
                     continue;
                 }
-                if (!capture.init(hwnd, 16)) {
+                if (!capture.init(hwnd, kDefaultAcquireTimeoutMs)) {
                     const std::string err = capture.last_error();
                     set_state(true, false, false, "连接失败", err);
-                    if (sleep_interruptible(500)) break;
+                    reset_wait();
+                    if (sleep_interruptible(100)) break;
                     continue;
                 }
                 const bool fallback = capture.using_fallback();
                 set_state(true, true, fallback,
                           fallback ? "PrintWindow（回退）" : "DXGI Desktop Duplication",
                           fallback ? capture.last_error() : "");
+                env_at = Clock::time_point{};
+                sync_gpu_info(capture, false);
             }
 
-            const Clock::time_point t0 = Clock::now();
-            const bool got = capture.acquire(work);  // 阻塞等新帧 + GPU 裁切 + Map 回读
-            const double acquire_ms = elapsed_ms(t0, Clock::now());
+            // 按 aim 线程的模型规格构建/重建零拷贝预处理池；未启用时释放池。
+            const int want_model = desired_gpu_model.load(std::memory_order_relaxed);
+            if (want_model > 0) {
+                capture.prepare_gpu_input(want_model,
+                                          desired_gpu_input_255.load(std::memory_order_relaxed));
+            } else if (capture.gpu_pool().ready) {
+                capture.prepare_gpu_input(0, false);
+            }
+            sync_gpu_info(capture, true);
+            sync_capture_state(capture);
 
+            const bool gpu_mode =
+                gpu_output_on.load(std::memory_order_relaxed) &&
+                capture.mode() == Capture::Mode::DesktopDuplication && capture.gpu_pool().ready;
+
+            // ---------------------------------------------------------- 零拷贝 GPU 路径
+            if (gpu_mode) {
+                int slot = -1;
+                int prev_latest = -1;
+                {
+                    std::unique_lock<std::mutex> lk(mu);
+                    auto pick = [&]() -> int {
+                        for (int i = 0; i < kMaxGpuSlots; ++i) {
+                            if (slot_state[static_cast<std::size_t>(i)] == SlotState::Free) return i;
+                        }
+                        // 优先覆盖非最新 Ready 槽（陈旧帧），最后才覆盖最新（新帧会替代它）。
+                        for (int i = 0; i < kMaxGpuSlots; ++i) {
+                            if (slot_state[static_cast<std::size_t>(i)] == SlotState::Ready &&
+                                i != gpu_latest) {
+                                return i;
+                            }
+                        }
+                        if (gpu_latest >= 0 &&
+                            slot_state[static_cast<std::size_t>(gpu_latest)] == SlotState::Ready) {
+                            return gpu_latest;
+                        }
+                        return -1;
+                    };
+                    slot = pick();
+                    if (slot < 0) {
+                        // 所有槽位都在推理手中：等释放（推理一帧完成后 release_gpu）。
+                        cv.wait_for(lk, std::chrono::milliseconds(2), [&] {
+                            if (stop) return true;
+                            for (int i = 0; i < kMaxGpuSlots; ++i) {
+                                if (slot_state[static_cast<std::size_t>(i)] != SlotState::InUse) {
+                                    return true;
+                                }
+                            }
+                            return false;
+                        });
+                        slot = pick();
+                    }
+                    if (slot >= 0) {
+                        prev_latest = gpu_latest;
+                        slot_state[static_cast<std::size_t>(slot)] = SlotState::InUse;
+                    }
+                }
+                if (slot < 0) continue;  // 等推理归还槽位，不进入等帧计时
+
+                if (!waiting) {
+                    wait_start = Clock::now();
+                    waiting = true;
+                }
+                GpuFrame gf{};
+                const bool got = capture.acquire_gpu(slot, gf);
+                const CaptureTimings t = capture.last_timings();
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    st.attempts += t.attempts;
+                    st.timeouts += t.timeouts;
+                    st.cursor_only += t.cursor_only;
+                }
+                sync_gpu_info(capture, false);
+                sync_capture_state(capture);
+                const double acquire = elapsed_ms(wait_start, Clock::now());
+
+                if (!got) {
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        slot_state[static_cast<std::size_t>(slot)] = SlotState::Free;
+                        cv.notify_all();
+                    }
+                    if (t.attempts == 0 || !capture.gpu_pool().ready) {
+                        // 未进入等帧等待（窗口最小化/区域非法/池失效）：短暂让出 CPU 后重试。
+                        reset_wait();
+                        if (sleep_interruptible(kIdleSleepMs)) break;
+                    }
+                    // 超时/仅光标：AcquireNextFrame 已等待，直接重试，不额外 sleep。
+                    continue;
+                }
+
+                const double busy = t.gpu_copy_ms + t.map_wait_ms + t.memcpy_ms + t.gpu_preprocess_ms;
+                const double frame_wait = std::max(0.0, acquire - busy);
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    // 上一帧最新（尚未消费）被新帧替代 → 计 dropped；若已被消费则 gpu_latest 为 -1。
+                    if (prev_latest >= 0 && gpu_latest == prev_latest &&
+                        slot_state[static_cast<std::size_t>(prev_latest)] == SlotState::Ready) {
+                        ++dropped;
+                    }
+                    slot_state[static_cast<std::size_t>(slot)] = SlotState::Ready;
+                    gpu_latest = slot;
+                    gpu_meta = gf;
+                    st.width = gf.width;
+                    st.height = gf.height;
+                    st.origin_x = gf.origin_x;
+                    st.origin_y = gf.origin_y;
+                    st.client_width = gf.client_width;
+                    st.client_height = gf.client_height;
+                    ++st.produced;
+                    st.dropped = dropped;
+                    record_sample_locked(PathKind::ZeroCopy, acquire, frame_wait, t.gpu_copy_ms,
+                                         t.map_wait_ms, t.memcpy_ms, t.gpu_preprocess_ms);
+                    cv.notify_all();
+                }
+                waiting = false;
+                continue;
+            }
+
+            // ---------------------------------------------------------- CPU 路径（staging / GDI）
+            if (!waiting) {
+                wait_start = Clock::now();
+                waiting = true;
+            }
+            const bool got = capture.acquire(work);
+            const CaptureTimings t = capture.last_timings();
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                st.attempts += t.attempts;
+                st.timeouts += t.timeouts;
+                st.cursor_only += t.cursor_only;
+            }
+            sync_gpu_info(capture, false);
+            sync_capture_state(capture);
+            const double acquire = elapsed_ms(wait_start, Clock::now());
             if (!got) {
                 // 窗口被关闭/销毁：结束当前抓屏会话，下一轮重新查找窗口。
                 if (!IsWindow(capture.window())) {
                     capture.shutdown();
                     set_state(false, false, false, "未找到 Apex 窗口", "");
-                    if (sleep_interruptible(250)) break;
+                    reset_wait();
+                    sync_gpu_info(capture, true);
+                    if (sleep_interruptible(50)) break;
                     continue;
                 }
-                // 没有新帧/仅光标更新/最小化/抓屏暂时失败：短暂让出 CPU 后重试（与旧同步实现一致）。
-                {
-                    std::lock_guard<std::mutex> lk(mu);
-                    st.acquire_ms = st.acquire_ms <= 0.0
-                                        ? acquire_ms
-                                        : st.acquire_ms * 0.9 + acquire_ms * 0.1;
+                if (t.attempts == 0) {
+                    // 没有进入 AcquireNextFrame 等待（最小化/区域非法/GDI 失败等）。
+                    reset_wait();
+                    if (sleep_interruptible(kIdleSleepMs)) break;
                 }
-                if (sleep_interruptible(1)) break;
                 continue;
             }
 
-            // 发布最新帧到邮箱（单槽覆盖）；work 收回旧邮箱缓冲用于下一次采集，避免每帧分配。
+            const bool fallback = capture.using_fallback();
+            const double busy = t.gpu_copy_ms + t.map_wait_ms + t.memcpy_ms + t.gpu_preprocess_ms;
+            const double frame_wait = std::max(0.0, acquire - busy);
             {
                 std::lock_guard<std::mutex> lk(mu);
                 if (has_frame) ++dropped;
@@ -111,15 +353,17 @@ struct CaptureFeed::Impl {
                 st.origin_y = latest.origin_y;
                 st.client_width = latest.client_width;
                 st.client_height = latest.client_height;
-                st.acquire_ms = st.acquire_ms <= 0.0 ? acquire_ms
-                                                      : st.acquire_ms * 0.9 + acquire_ms * 0.1;
                 ++st.produced;
                 st.dropped = dropped;
+                record_sample_locked(fallback ? PathKind::Gdi : PathKind::Staging, acquire,
+                                     frame_wait, t.gpu_copy_ms, t.map_wait_ms, t.memcpy_ms,
+                                     t.gpu_preprocess_ms);
                 cv.notify_all();
             }
-            // PrintWindow 回退无垂直同步节流：与旧同步路径一样降速到约 100Hz 以免空耗 CPU。
-            if (capture.using_fallback()) {
-                if (sleep_interruptible(8)) break;
+            waiting = false;
+            // PrintWindow 回退无垂直同步节流：保留软节流避免空耗 CPU（与显示节拍无关）。
+            if (fallback) {
+                if (sleep_interruptible(kFallbackThrottleMs)) break;
             }
         }
         capture.shutdown();
@@ -139,6 +383,14 @@ void CaptureFeed::start() {
         d.latest = Frame{};
         d.st = CaptureFeedState{};
         d.dropped = 0;
+        d.slot_state.fill(Impl::SlotState::Free);
+        d.gpu_latest = -1;
+        d.gpu_meta = GpuFrame{};
+        d.gpu_gen = 0;
+        d.host_info = CaptureGpuHost{};
+        d.pool_info = GpuInputPool{};
+        d.last_path = Impl::PathKind::None;
+        d.ema_valid = false;
         d.running.store(true, std::memory_order_release);
     }
     try {
@@ -162,6 +414,8 @@ void CaptureFeed::stop() {
         std::lock_guard<std::mutex> lk(d.mu);
         d.has_frame = false;
         d.latest = Frame{};
+        d.slot_state.fill(Impl::SlotState::Free);
+        d.gpu_latest = -1;
         d.running.store(false, std::memory_order_release);
     }
 }
@@ -187,6 +441,76 @@ CaptureFeed::Consume CaptureFeed::consume(Frame& out, unsigned timeout_ms) {
     std::swap(out, d.latest);
     d.has_frame = false;
     return Consume::Frame;
+}
+
+void CaptureFeed::configure_gpu_input(int model_size, bool input_255) {
+    Impl& d = *impl_;
+    if (model_size <= 0) {
+        d.desired_gpu_model.store(0, std::memory_order_relaxed);
+        d.desired_gpu_input_255.store(false, std::memory_order_relaxed);
+        return;
+    }
+    d.desired_gpu_input_255.store(input_255, std::memory_order_relaxed);
+    d.desired_gpu_model.store(model_size, std::memory_order_relaxed);
+}
+
+void CaptureFeed::enable_gpu_output(bool on) {
+    Impl& d = *impl_;
+    {
+        std::lock_guard<std::mutex> lk(d.mu);
+        const bool changed = d.gpu_output_on.load(std::memory_order_relaxed) != on;
+        d.gpu_output_on.store(on, std::memory_order_relaxed);
+        if (changed) {
+            // 切换路径时清理两条邮箱中的存量帧，避免消费到切换前的陈旧帧。
+            d.gpu_latest = -1;
+            for (auto& s : d.slot_state) {
+                if (s == Impl::SlotState::Ready) s = Impl::SlotState::Free;
+            }
+            if (on) {
+                // 切到 GPU 路径：CPU 邮箱里的旧帧不再有效。
+                d.has_frame = false;
+                d.latest = Frame{};
+            }
+            d.cv.notify_all();
+        }
+    }
+}
+
+CaptureGpuHost CaptureFeed::gpu_host() const {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    return impl_->host_info;
+}
+
+GpuInputPool CaptureFeed::gpu_output() const {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    return impl_->pool_info;
+}
+
+CaptureFeed::Consume CaptureFeed::consume_gpu(GpuFrame& out, unsigned timeout_ms) {
+    Impl& d = *impl_;
+    std::unique_lock<std::mutex> lk(d.mu);
+    d.cv.wait_for(lk, std::chrono::milliseconds(timeout_ms),
+                  [&d] { return d.stop || d.gpu_latest >= 0; });
+    if (d.stop) return Consume::Stopped;
+    const int slot = d.gpu_latest;
+    if (slot < 0 || slot >= kMaxGpuSlots ||
+        d.slot_state[static_cast<std::size_t>(slot)] != Impl::SlotState::Ready) {
+        return Consume::Timeout;
+    }
+    d.slot_state[static_cast<std::size_t>(slot)] = Impl::SlotState::InUse;
+    d.gpu_latest = -1;
+    out = d.gpu_meta;
+    return Consume::Frame;
+}
+
+void CaptureFeed::release_gpu(int slot, std::uint64_t generation) {
+    Impl& d = *impl_;
+    std::lock_guard<std::mutex> lk(d.mu);
+    if (slot < 0 || slot >= kMaxGpuSlots || generation != d.gpu_gen) return;
+    if (d.slot_state[static_cast<std::size_t>(slot)] == Impl::SlotState::InUse) {
+        d.slot_state[static_cast<std::size_t>(slot)] = Impl::SlotState::Free;
+        d.cv.notify_all();
+    }
 }
 
 CaptureFeedState CaptureFeed::state() const {

@@ -29,6 +29,11 @@ inline constexpr int kTurboJumpUpMsDefault = 11;
 inline constexpr int kTurboJumpStartDelayMsMin = 50;
 inline constexpr int kTurboJumpStartDelayMsMax = 500;
 inline constexpr int kTurboJumpStartDelayMsDefault = 150;
+// 推理目标帧率（aim 循环自限速；预算 = 1000/target_fps ms，忙完等待补齐，超预算不追帧）。
+// 300+ 在绝大多数机器上等价于“尽量快”；默认 240 给足余量又不至于无上限空耗。
+inline constexpr int kTargetFpsMin = 30;
+inline constexpr int kTargetFpsMax = 500;
+inline constexpr int kTargetFpsDefault = 240;
 
 struct AppConfig {
     // ---- 模型 / 推理 ----
@@ -40,6 +45,9 @@ struct AppConfig {
     std::string provider = "auto";          // 执行提供者：auto（DirectML 优先，失败回退 CPU）| directml | cpu
     int dml_device_id = 0;                  // DirectML 适配器序号（0 = 系统默认）
     double conf_threshold = 0.5;            // 置信度阈值（低于该值的检测框丢弃）
+    // 推理循环目标帧率：aim 线程每帧预算 1000/target_fps ms，忙完等待补齐；超预算不追帧。
+    // 范围 30..500（500 ≈ 不设限）。抓屏/推理不受显示器刷新率约束，此参数是整个循环的负载上限。
+    int target_fps = kTargetFpsDefault;
 
     // ---- 磁吸瞄准：只保留 4 个行为参数（屏幕像素空间，准星 = 屏幕中心；按住 trigger_vk 才生效） ----
     // 内部固定常量（不再作为滑块）：磁性核心区=25% FOV、边缘衰减指数 1.5、单帧限速 40 px、

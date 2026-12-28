@@ -77,8 +77,23 @@ struct Status {
     double ai_post_ms = 0.0;         // 置信度过滤 + 同类去重 + 类别统计 + 区域坐标→客户区屏幕坐标
     double ai_aim_ms = 0.0;          // 类别优先级过滤 + Aim::update + 触发键轮询 + 鼠标位移输出
     double ai_wait_ms = 0.0;         // aim 线程阻塞等待新帧（含抓屏节拍/超时）
+    double ai_pace_ms = 0.0;         // 推理目标帧率限速等待（预算 1000/target_fps，忙完补齐）
     double ai_other_ms = 0.0;        // 其余循环/状态发布开销（interval - 其余阶段）
     unsigned long long ai_capture_dropped = 0;  // capture 线程因消费者来不及时覆盖丢弃的旧帧总数
+    // 抓屏线程分段（最近 ~1 秒窗口平均，ms；与推理并行，不计入上面的相加阶段）：
+    double ai_cap_frame_wait_ms = 0.0;      // AcquireNextFrame 等新帧（含无新帧重试）
+    double ai_cap_gpu_copy_ms = 0.0;        // CopySubresourceRegion 提交（staging 路径）
+    double ai_cap_map_wait_ms = 0.0;        // Map 等待 GPU 回读（staging 路径）
+    double ai_cap_memcpy_ms = 0.0;          // staging → Frame CPU 拷贝（staging 路径）
+    double ai_cap_gpu_preprocess_ms = 0.0;  // 零拷贝 GPU 预处理（D3D11 compute 提交+完成等待）
+    unsigned long long ai_cap_attempts = 0;     // 窗口内 AcquireNextFrame 调用次数
+    unsigned long long ai_cap_timeouts = 0;     // 窗口内超时无新帧次数
+    unsigned long long ai_cap_cursor_only = 0;  // 窗口内仅光标更新次数
+    std::string ai_cap_path;                    // "zero-copy" | "staging" | "gdi"
+    std::string ai_capture_env;                 // 抓屏环境诊断（启动/变化时写日志）
+    std::string ai_gpu_note;                    // 零拷贝绑定/回退说明（空 = 正常）
+    bool ai_zero_copy = false;
+    int ai_target_fps = 0;                      // 推理目标帧率（config.target_fps）
     // 瞄准
     int detection_count = 0;
     bool trigger_down = false;

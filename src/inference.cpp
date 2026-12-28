@@ -3,6 +3,10 @@
 #include <dml_provider_factory.h>
 #include <onnxruntime_cxx_api.h>
 
+#include <d3d12.h>
+#include <dxgi1_4.h>
+#include <wrl/client.h>
+
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -31,6 +35,8 @@
 
 namespace apex {
 namespace {
+
+using Microsoft::WRL::ComPtr;
 
 // ---------------------------------------------------------------------------
 // NMS
@@ -358,6 +364,21 @@ struct Detector::Impl {
 
     std::vector<float> input;  // NCHW [1,3,S,S]，跨帧复用
 
+    // ---- 零拷贝 GPU 输入（仅同适配器 DML1 会话） ----
+    bool gpu_session = false;                 // 会话建在自有 D3D12 设备 + DML 设备 + 命令队列上（DML1）
+    ComPtr<ID3D12Device> d3d12_device;
+    ComPtr<ID3D12CommandQueue> d3d12_queue;
+    ComPtr<IDMLDevice> dml_device;
+    const OrtDmlApi* dml_api = nullptr;
+    bool gpu_bound = false;
+    std::uint64_t gpu_bound_luid = 0;
+    int gpu_bound_slots = 0;
+    int gpu_bound_model = 0;
+    std::unique_ptr<Ort::MemoryInfo> gpu_mem_info;
+    std::vector<ComPtr<ID3D12Resource>> gpu_resources;
+    std::vector<void*> gpu_allocs;
+    std::vector<Ort::Value> gpu_inputs;
+
     // 双线性缩放查找表（仅依赖帧尺寸与 letterbox，尺寸变化时才重建）。
     std::vector<int> x0;
     std::vector<int> x1;
@@ -441,8 +462,81 @@ std::map<int, std::string> parse_class_names(const char* text) {
     return out;
 }
 
+// 释放零拷贝输入绑定（先销毁引用 DML 分配的 OrtValue，再释放分配与 D3D12 资源）。
+void clear_gpu_binding(Detector::Impl& im) {
+    im.gpu_inputs.clear();
+    for (void* p : im.gpu_allocs) {
+        if (p != nullptr && im.dml_api != nullptr) {
+            OrtStatus* st = im.dml_api->FreeGPUAllocation(p);
+            if (st != nullptr) Ort::GetApi().ReleaseStatus(st);
+        }
+    }
+    im.gpu_allocs.clear();
+    im.gpu_resources.clear();
+    im.gpu_mem_info.reset();
+    im.gpu_bound = false;
+    im.gpu_bound_luid = 0;
+    im.gpu_bound_slots = 0;
+    im.gpu_bound_model = 0;
+}
+
+// 在与抓屏相同的适配器（LUID）上创建 D3D12 设备 + 命令队列 + DML 设备，并取 OrtDmlApi。
+// 全部成功才返回 true；失败时输出 err（调用方会退回旧 DML / CPU 路径）。
+bool create_same_adapter_dml(const GpuSessionHost& host, ComPtr<ID3D12Device>& dev,
+                             ComPtr<ID3D12CommandQueue>& queue, ComPtr<IDMLDevice>& dml,
+                             const OrtDmlApi*& api, std::string& err) {
+    err.clear();
+    ComPtr<IDXGIFactory4> factory;
+    HRESULT hr = CreateDXGIFactory1(IID_PPV_ARGS(&factory));
+    if (FAILED(hr)) {
+        err = "CreateDXGIFactory1 failed (0x" + std::to_string(static_cast<unsigned>(hr)) + ")";
+        return false;
+    }
+    LUID luid{};
+    luid.LowPart = static_cast<DWORD>(host.adapter_luid & 0xFFFFFFFFull);
+    luid.HighPart = static_cast<LONG>(host.adapter_luid >> 32);
+    ComPtr<IDXGIAdapter1> adapter;
+    hr = factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(&adapter));
+    if (FAILED(hr)) {
+        err = "EnumAdapterByLuid failed (0x" + std::to_string(static_cast<unsigned>(hr)) + ")";
+        return false;
+    }
+    hr = D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev));
+    if (FAILED(hr)) {
+        err = "D3D12CreateDevice failed (0x" + std::to_string(static_cast<unsigned>(hr)) + ")";
+        return false;
+    }
+    D3D12_COMMAND_QUEUE_DESC qd{};
+    qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    qd.Flags = D3D12_COMMAND_QUEUE_FLAG_DISABLE_GPU_TIMEOUT;
+    hr = dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue));
+    if (FAILED(hr)) {
+        err = "CreateCommandQueue failed (0x" + std::to_string(static_cast<unsigned>(hr)) + ")";
+        return false;
+    }
+    hr = DMLCreateDevice(dev.Get(), DML_CREATE_DEVICE_FLAG_NONE, IID_PPV_ARGS(&dml));
+    if (FAILED(hr)) {
+        err = "DMLCreateDevice failed (0x" + std::to_string(static_cast<unsigned>(hr)) + ")";
+        return false;
+    }
+    api = nullptr;
+    OrtStatus* st = Ort::GetApi().GetExecutionProviderApi(
+        "DML", ORT_API_VERSION, reinterpret_cast<const void**>(&api));
+    if (st != nullptr) {
+        err = std::string("GetExecutionProviderApi(DML): ") + Ort::GetApi().GetErrorMessage(st);
+        Ort::GetApi().ReleaseStatus(st);
+        return false;
+    }
+    if (api == nullptr) {
+        err = "GetExecutionProviderApi(DML) returned null";
+        return false;
+    }
+    return true;
+}
+
 // 创建会话并探测模型契约。任何失败都不修改 im 中已提交的状态（事务式）。
-bool build_session(Detector::Impl& im, bool use_dml, std::string& err) {
+// host 可用时用同适配器 D3D12/DML1（零拷贝前提）；否则退回 OrtSessionOptionsAppendExecutionProvider_DML。
+bool build_session(Detector::Impl& im, bool use_dml, const GpuSessionHost* host, std::string& err) {
     err.clear();
     try {
         Ort::SessionOptions options;
@@ -450,9 +544,25 @@ bool build_session(Detector::Impl& im, bool use_dml, std::string& err) {
         // DirectML 要求禁用内存模式；CPU 路径沿用同一设置，行为一致。
         options.DisableMemPattern();
         options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+        ComPtr<ID3D12Device> dev12;
+        ComPtr<ID3D12CommandQueue> queue;
+        ComPtr<IDMLDevice> dml;
+        const OrtDmlApi* dml_api = nullptr;
+        bool gpu_session = false;
         if (use_dml) {
-            Ort::ThrowOnError(
-                OrtSessionOptionsAppendExecutionProvider_DML(options, im.dml_device_id));
+            if (host != nullptr && host->available) {
+                std::string gpu_err;
+                if (!create_same_adapter_dml(*host, dev12, queue, dml, dml_api, gpu_err)) {
+                    err = gpu_err;
+                    return false;
+                }
+                Ort::ThrowOnError(
+                    dml_api->SessionOptionsAppendExecutionProvider_DML1(options, dml.Get(), queue.Get()));
+                gpu_session = true;
+            } else {
+                Ort::ThrowOnError(
+                    OrtSessionOptionsAppendExecutionProvider_DML(options, im.dml_device_id));
+            }
         }
 
         auto session = std::make_unique<Ort::Session>(im.env, im.model_path_w.c_str(), options);
@@ -536,6 +646,7 @@ bool build_session(Detector::Impl& im, bool use_dml, std::string& err) {
         }
 
         // 全部成功：提交。
+        clear_gpu_binding(im);
         im.session = std::move(session);
         im.input_name = std::move(input_name);
         im.output_name = std::move(output_name);
@@ -545,6 +656,11 @@ bool build_session(Detector::Impl& im, bool use_dml, std::string& err) {
         im.model_size = model_size;
         im.input.resize(static_cast<std::size_t>(3) * static_cast<std::size_t>(model_size) *
                         static_cast<std::size_t>(model_size));
+        im.gpu_session = gpu_session;
+        im.d3d12_device = std::move(dev12);
+        im.d3d12_queue = std::move(queue);
+        im.dml_device = std::move(dml);
+        im.dml_api = dml_api;
         return true;
     } catch (const std::exception& e) {
         err = e.what();
@@ -677,27 +793,12 @@ void preprocess(Detector::Impl& im, const std::uint8_t* bgra, int width, int hei
     }
 }
 
-// 预处理 + Run + 解码；异常向上抛出，由 predict 统一处理（含 auto 模式的运行时回退）。
-void run_and_decode(Detector::Impl& im, const std::uint8_t* bgra, int width, int height,
-                    std::vector<Detection>& out, PredictTimings* timings) {
+// Run + 解码（输入张量已就绪：CPU 上传或 DML 共享缓冲绑定）。异常向上抛出，由调用方统一处理。
+// run_start 为 Run 开始时刻（CPU 路径在预处理之后，GPU 路径在进入时），用于 run_ms 计时。
+void run_session_and_decode(Detector::Impl& im, Ort::Value& input_tensor,
+                            std::vector<Detection>& out, PredictTimings* timings,
+                            std::chrono::steady_clock::time_point run_start) {
     using StageClock = std::chrono::steady_clock;
-    if (timings) *timings = PredictTimings{};
-    const auto t_start = StageClock::now();
-
-    const Letterbox lb = make_letterbox(width, height, im.model_size);
-    if (!lb.valid()) {
-        throw std::runtime_error("invalid letterbox parameters");
-    }
-    preprocess(im, bgra, width, height, lb);
-    const auto t_preprocessed = StageClock::now();
-    if (timings) {
-        timings->preprocess_ms =
-            std::chrono::duration<double, std::milli>(t_preprocessed - t_start).count();
-    }
-
-    const std::array<std::int64_t, 4> input_shape{1, 3, im.model_size, im.model_size};
-    Ort::Value input_tensor = Ort::Value::CreateTensor<float>(
-        im.memory_info, im.input.data(), im.input.size(), input_shape.data(), input_shape.size());
     const char* input_names[] = {im.input_name.c_str()};
     const char* output_names[] = {im.output_name.c_str()};
 
@@ -705,8 +806,7 @@ void run_and_decode(Detector::Impl& im, const std::uint8_t* bgra, int width, int
                                                       &input_tensor, 1, output_names, 1);
     const auto t_run = StageClock::now();
     if (timings) {
-        timings->run_ms =
-            std::chrono::duration<double, std::milli>(t_run - t_preprocessed).count();
+        timings->run_ms = std::chrono::duration<double, std::milli>(t_run - run_start).count();
     }
     if (outputs.empty() || !outputs[0].IsTensor()) {
         throw std::runtime_error("model did not return a tensor output");
@@ -737,6 +837,43 @@ void run_and_decode(Detector::Impl& im, const std::uint8_t* bgra, int width, int
     }
 }
 
+// CPU 路径：预处理 + 构造 CPU 输入张量 + Run + 解码。
+void run_and_decode(Detector::Impl& im, const std::uint8_t* bgra, int width, int height,
+                    std::vector<Detection>& out, PredictTimings* timings) {
+    using StageClock = std::chrono::steady_clock;
+    if (timings) *timings = PredictTimings{};
+    const auto t_start = StageClock::now();
+
+    const Letterbox lb = make_letterbox(width, height, im.model_size);
+    if (!lb.valid()) {
+        throw std::runtime_error("invalid letterbox parameters");
+    }
+    preprocess(im, bgra, width, height, lb);
+    const auto t_preprocessed = StageClock::now();
+    if (timings) {
+        timings->preprocess_ms =
+            std::chrono::duration<double, std::milli>(t_preprocessed - t_start).count();
+    }
+
+    const std::array<std::int64_t, 4> input_shape{1, 3, im.model_size, im.model_size};
+    Ort::Value input_tensor = Ort::Value::CreateTensor<float>(
+        im.memory_info, im.input.data(), im.input.size(), input_shape.data(), input_shape.size());
+    run_session_and_decode(im, input_tensor, out, timings, t_preprocessed);
+}
+
+// 零拷贝 GPU 路径：输入张量是绑定到共享缓冲的 DML OrtValue；GPU 预处理已在抓屏线程完成，
+// 此处 preprocess_ms = 0，run_ms 含等待 DML 完成（模型输入读取共享缓冲）。
+void run_and_decode_gpu(Detector::Impl& im, int slot, std::vector<Detection>& out,
+                        PredictTimings* timings) {
+    using StageClock = std::chrono::steady_clock;
+    if (timings) *timings = PredictTimings{};
+    if (!im.gpu_bound || slot < 0 || static_cast<std::size_t>(slot) >= im.gpu_inputs.size()) {
+        throw std::runtime_error("GPU input slot is not bound");
+    }
+    const auto t_start = StageClock::now();
+    run_session_and_decode(im, im.gpu_inputs[static_cast<std::size_t>(slot)], out, timings, t_start);
+}
+
 bool run_catching(Detector::Impl& im, const std::uint8_t* bgra, int width, int height,
                   std::vector<Detection>& out, std::string& err, PredictTimings* timings) {
     err.clear();
@@ -753,6 +890,22 @@ bool run_catching(Detector::Impl& im, const std::uint8_t* bgra, int width, int h
     return false;
 }
 
+bool run_catching_gpu(Detector::Impl& im, int slot, std::vector<Detection>& out, std::string& err,
+                      PredictTimings* timings) {
+    err.clear();
+    try {
+        run_and_decode_gpu(im, slot, out, timings);
+        return true;
+    } catch (const std::exception& e) {
+        err = e.what();
+        if (err.empty()) err = "unknown exception during GPU-input inference";
+    } catch (...) {
+        err = "unknown non-standard exception during GPU-input inference";
+    }
+    out.clear();
+    return false;
+}
+
 }  // namespace
 
 Detector::Detector() = default;
@@ -761,7 +914,8 @@ Detector::Detector(Detector&&) noexcept = default;
 Detector& Detector::operator=(Detector&&) noexcept = default;
 
 bool Detector::init(const std::string& model_path, const std::string& provider_pref,
-                    int dml_device_id, bool input_255, std::string& err) {
+                    int dml_device_id, bool input_255, std::string& err,
+                    const GpuSessionHost* gpu_host) {
     err.clear();
     shutdown();
 
@@ -795,36 +949,66 @@ bool Detector::init(const std::string& model_path, const std::string& provider_p
     impl->input_255 = input_255;
     impl->auto_fallback = pref == "auto";
 
+    // 会话创建策略：
+    //   - 有同适配器宿主（抓屏 DXGI 设备可用）时优先 DML1（自有 D3D12/DML 设备，零拷贝前提）；
+    //     DML1 失败则退回旧的 DML(device_id) 路径（CPU 输入，不能零拷贝），仍失败再按 auto 回退 CPU；
+    //   - 无宿主时直接旧 DML(device_id)（或 CPU）。
+    // 零拷贝绑定由 aim 线程随后调用 bind_gpu_input() 完成；init 只保证会话/设备就绪。
     if (pref == "cpu") {
         std::string cpu_err;
-        if (!build_session(*impl, /*use_dml=*/false, cpu_err)) {
+        if (!build_session(*impl, /*use_dml=*/false, nullptr, cpu_err)) {
             err = "Detector::init: CPU session failed: " + cpu_err;
             return false;
         }
         impl->provider = "cpu";
-    } else if (pref == "directml") {
-        std::string dml_err;
-        if (!build_session(*impl, /*use_dml=*/true, dml_err)) {
-            err = "Detector::init: DirectML session failed (device " +
-                  std::to_string(dml_device_id) + "): " + dml_err;
-            return false;
+        impl_ = std::move(impl);
+        err.clear();
+        return true;
+    }
+
+    std::string fail_reason;
+    std::string note;
+    bool dml_ok = false;
+    const bool host_available = gpu_host != nullptr && gpu_host->available;
+    if (host_available) {
+        std::string gpu_err;
+        if (build_session(*impl, /*use_dml=*/true, gpu_host, gpu_err)) {
+            dml_ok = true;
+        } else {
+            std::string legacy_err;
+            if (build_session(*impl, /*use_dml=*/true, nullptr, legacy_err)) {
+                dml_ok = true;
+                note = "DML1/同适配器设备不可用（" + gpu_err + "），已改用 DML(device_id=" +
+                       std::to_string(dml_device_id) + ")，零拷贝不可用";
+            } else {
+                fail_reason = "DML1: " + gpu_err + "; DML(device_id): " + legacy_err;
+            }
         }
+    } else {
+        std::string dml_err;
+        if (build_session(*impl, /*use_dml=*/true, nullptr, dml_err)) {
+            dml_ok = true;
+        } else {
+            fail_reason = "DML(device_id=" + std::to_string(dml_device_id) + "): " + dml_err;
+        }
+    }
+
+    if (dml_ok) {
         impl->provider = "directml";
+        if (!note.empty()) impl->fallback_reason = note;
+    } else if (pref == "directml") {
+        err = "Detector::init: DirectML session failed: " + fail_reason;
+        return false;
     } else {
         // auto：DirectML 优先；会话创建失败（或运行期失败，见 predict）即回退 CPU。
-        std::string dml_err;
-        if (build_session(*impl, /*use_dml=*/true, dml_err)) {
-            impl->provider = "directml";
-        } else {
-            std::string cpu_err;
-            if (!build_session(*impl, /*use_dml=*/false, cpu_err)) {
-                err = "Detector::init: DirectML failed (" + dml_err +
-                      ") and CPU fallback also failed (" + cpu_err + ")";
-                return false;
-            }
-            impl->provider = "cpu";
-            impl->fallback_reason = "DirectML init failed: " + dml_err;
+        std::string cpu_err;
+        if (!build_session(*impl, /*use_dml=*/false, nullptr, cpu_err)) {
+            err = "Detector::init: DirectML failed (" + fail_reason +
+                  ") and CPU fallback also failed (" + cpu_err + ")";
+            return false;
         }
+        impl->provider = "cpu";
+        impl->fallback_reason = "DirectML init failed: " + fail_reason;
     }
 
     impl_ = std::move(impl);
@@ -859,7 +1043,7 @@ bool Detector::predict(const std::uint8_t* bgra, int width, int height,
     if (impl_->provider == "directml" && impl_->auto_fallback) {
         const std::string dml_err = run_err;
         std::string cpu_err;
-        if (build_session(*impl_, /*use_dml=*/false, cpu_err)) {
+        if (build_session(*impl_, /*use_dml=*/false, nullptr, cpu_err)) {
             impl_->provider = "cpu";
             impl_->fallback_reason = "DirectML run failed: " + dml_err;
             PredictTimings retry;
@@ -885,6 +1069,217 @@ bool Detector::predict(const std::uint8_t* bgra, int width, int height,
 
     if (timings) *timings = attempt;
     err = "Detector::predict: " + run_err;
+    return false;
+}
+
+bool Detector::bind_gpu_input(const GpuInputBinding& binding, std::string& err) {
+    err.clear();
+    if (!impl_ || !impl_->session) {
+        err = "Detector::bind_gpu_input: detector is not initialized";
+        return false;
+    }
+    if (impl_->provider != "directml" || !impl_->gpu_session || !impl_->d3d12_device ||
+        !impl_->d3d12_queue || impl_->dml_api == nullptr) {
+        err = "当前会话不是同适配器 DML1 会话（或未启用 DirectML），无法绑定零拷贝输入";
+        return false;
+    }
+    if (!binding.ready || binding.slot_count <= 0 ||
+        binding.slot_count > static_cast<int>(binding.handles.size())) {
+        err = "GPU 输入绑定信息无效（未就绪或槽位数非法）";
+        return false;
+    }
+    const int S = impl_->model_size;
+    const std::size_t elems = 3ull * static_cast<std::size_t>(S) * static_cast<std::size_t>(S);
+    const std::size_t bytes = elems * sizeof(float);
+    if (binding.model_size != S || binding.input_255 != impl_->input_255 ||
+        binding.buffer_bytes != static_cast<int>(bytes)) {
+        err = "GPU 输入池规格与当前模型不一致（model_size/input_255/缓冲大小）";
+        return false;
+    }
+    LUID luid = impl_->d3d12_device->GetAdapterLuid();
+    const std::uint64_t dev_luid =
+        (static_cast<std::uint64_t>(static_cast<std::uint32_t>(luid.HighPart)) << 32) |
+        static_cast<std::uint64_t>(luid.LowPart);
+    if (dev_luid != binding.adapter_luid) {
+        err = "推理设备与抓屏不在同一适配器（D3D12/DML 设备 LUID 与抓屏池不一致）";
+        return false;
+    }
+
+    // 先释放旧绑定：避免同一共享缓冲被两个 D3D12 资源别名同时持有；失败则回到无绑定状态
+    // （调用方/引擎会关闭 GPU 输出并改用 CPU 抓屏帧）。
+    clear_gpu_binding(*impl_);
+    std::vector<void*> allocs;  // 失败路径需释放已创建的 DML 分配
+    try {
+        HRESULT hr = S_OK;
+        std::vector<ComPtr<ID3D12Resource>> resources;
+        resources.reserve(static_cast<std::size_t>(binding.slot_count));
+        for (int i = 0; i < binding.slot_count; ++i) {
+            if (binding.handles[static_cast<std::size_t>(i)] == nullptr) {
+                throw std::runtime_error("共享缓冲句柄为空");
+            }
+            ComPtr<ID3D12Resource> res;
+            hr = impl_->d3d12_device->OpenSharedHandle(
+                static_cast<HANDLE>(binding.handles[static_cast<std::size_t>(i)]),
+                IID_PPV_ARGS(&res));
+            if (FAILED(hr)) {
+                throw std::runtime_error("OpenSharedHandle 失败 (HRESULT=0x" +
+                                         std::to_string(static_cast<unsigned>(hr)) + ")");
+            }
+            const D3D12_RESOURCE_DESC desc = res->GetDesc();
+            if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+                desc.Width < static_cast<UINT64>(bytes)) {
+                throw std::runtime_error("共享缓冲资源不是足够大的 buffer（截断/类型不符）");
+            }
+            resources.push_back(res);
+        }
+
+        // 打开后的 D3D12 资源共享资源初始为 COMMON；DML 内部把 GPU 张量视为 UAV（UNORDERED_ACCESS），
+        // 在推理前切到 UNORDERED_ACCESS，之后 DML/预处理的读写都在该状态。
+        {
+            ComPtr<ID3D12CommandAllocator> allocator;
+            hr = impl_->d3d12_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                            IID_PPV_ARGS(&allocator));
+            if (FAILED(hr)) throw std::runtime_error("CreateCommandAllocator 失败");
+            ComPtr<ID3D12GraphicsCommandList> list;
+            hr = impl_->d3d12_device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                       allocator.Get(), nullptr,
+                                                       IID_PPV_ARGS(&list));
+            if (FAILED(hr)) throw std::runtime_error("CreateCommandList 失败");
+            std::vector<D3D12_RESOURCE_BARRIER> barriers;
+            barriers.reserve(resources.size());
+            for (const auto& res : resources) {
+                D3D12_RESOURCE_BARRIER b{};
+                b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                b.Transition.pResource = res.Get();
+                b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                b.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+                b.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                barriers.push_back(b);
+            }
+            list->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+            hr = list->Close();
+            if (FAILED(hr)) throw std::runtime_error("CommandList::Close 失败");
+            ID3D12CommandList* lists[] = {list.Get()};
+            impl_->d3d12_queue->ExecuteCommandLists(1, lists);
+
+            ComPtr<ID3D12Fence> fence;
+            hr = impl_->d3d12_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence));
+            if (FAILED(hr)) throw std::runtime_error("CreateFence 失败");
+            HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            if (ev == nullptr) throw std::runtime_error("CreateEvent 失败");
+            const HRESULT shr = impl_->d3d12_queue->Signal(fence.Get(), 1);
+            if (SUCCEEDED(shr)) fence->SetEventOnCompletion(1, ev);
+            const DWORD waited = SUCCEEDED(shr) ? WaitForSingleObject(ev, 5000) : WAIT_FAILED;
+            CloseHandle(ev);
+            if (waited != WAIT_OBJECT_0) {
+                throw std::runtime_error("等待共享缓冲状态切换超时/失败");
+            }
+        }
+
+        // DML 显存包装 + OrtValue（DML 内存信息；数据指针是 DML allocation 句柄，非 CPU 指针）。
+        auto mem_info = std::make_unique<Ort::MemoryInfo>(
+            "DML", OrtAllocatorType::OrtDeviceAllocator, 0, OrtMemType::OrtMemTypeDefault);
+        const std::array<std::int64_t, 4> dims{1, 3, S, S};
+        std::vector<Ort::Value> values;
+        allocs.reserve(resources.size());
+        values.reserve(resources.size());
+        for (const auto& res : resources) {
+            void* alloc = nullptr;
+            OrtStatus* st = impl_->dml_api->CreateGPUAllocationFromD3DResource(res.Get(), &alloc);
+            if (st != nullptr) {
+                const std::string msg = Ort::GetApi().GetErrorMessage(st);
+                Ort::GetApi().ReleaseStatus(st);
+                throw std::runtime_error("CreateGPUAllocationFromD3DResource 失败: " + msg);
+            }
+            allocs.push_back(alloc);
+            values.push_back(Ort::Value::CreateTensor<float>(
+                *mem_info, static_cast<float*>(alloc), elems, dims.data(), dims.size()));
+        }
+
+        // 提交（此时不再抛异常）。
+        impl_->gpu_mem_info = std::move(mem_info);
+        impl_->gpu_resources = std::move(resources);
+        impl_->gpu_allocs = std::move(allocs);
+        impl_->gpu_inputs = std::move(values);
+        impl_->gpu_bound = true;
+        impl_->gpu_bound_luid = dev_luid;
+        impl_->gpu_bound_slots = binding.slot_count;
+        impl_->gpu_bound_model = S;
+        return true;
+    } catch (const std::exception& e) {
+        for (void* p : allocs) {
+            if (p != nullptr && impl_->dml_api != nullptr) {
+                OrtStatus* st = impl_->dml_api->FreeGPUAllocation(p);
+                if (st != nullptr) Ort::GetApi().ReleaseStatus(st);
+            }
+        }
+        err = std::string("绑定零拷贝 GPU 输入失败: ") + e.what();
+        return false;
+    } catch (...) {
+        for (void* p : allocs) {
+            if (p != nullptr && impl_->dml_api != nullptr) {
+                OrtStatus* st = impl_->dml_api->FreeGPUAllocation(p);
+                if (st != nullptr) Ort::GetApi().ReleaseStatus(st);
+            }
+        }
+        err = "绑定零拷贝 GPU 输入失败: 未知异常";
+        return false;
+    }
+}
+
+void Detector::unbind_gpu_input() noexcept {
+    if (impl_) clear_gpu_binding(*impl_);
+}
+
+bool Detector::gpu_input_ready() const noexcept {
+    return impl_ && impl_->gpu_session && impl_->gpu_bound && !impl_->gpu_inputs.empty();
+}
+
+bool Detector::gpu_capable() const noexcept {
+    return impl_ && impl_->provider == "directml" && impl_->gpu_session &&
+           impl_->d3d12_device != nullptr;
+}
+
+bool Detector::predict_gpu(int slot, std::vector<Detection>& out, std::string& err,
+                           PredictTimings* timings) {
+    out.clear();
+    err.clear();
+    if (timings) *timings = PredictTimings{};
+    if (!impl_ || !impl_->session) {
+        err = "Detector::predict_gpu: detector is not initialized";
+        return false;
+    }
+    if (!impl_->gpu_session || !impl_->gpu_bound || slot < 0 ||
+        static_cast<std::size_t>(slot) >= impl_->gpu_inputs.size()) {
+        err = "Detector::predict_gpu: GPU 输入槽位未绑定";
+        return false;
+    }
+
+    std::string run_err;
+    PredictTimings attempt;
+    if (run_catching_gpu(*impl_, slot, out, run_err, &attempt)) {
+        if (timings) *timings = attempt;
+        return true;
+    }
+
+    // 运行期回退：auto 模式下 DML 执行失败时重建 CPU 会话；当前帧没有 CPU 像素可重试，
+    // 返回失败并由引擎关闭 GPU 输出，下一帧改用 CPU 抓屏帧（predict()）。
+    if (impl_->provider == "directml" && impl_->auto_fallback) {
+        const std::string dml_err = run_err;
+        std::string cpu_err;
+        if (build_session(*impl_, /*use_dml=*/false, nullptr, cpu_err)) {
+            impl_->provider = "cpu";
+            impl_->fallback_reason = "DirectML GPU-input run failed: " + dml_err;
+            if (timings) *timings = attempt;
+            err = "DirectML GPU 输入运行失败，已切换 CPU 会话；下一帧改用 CPU 抓屏帧: " + dml_err;
+            return false;
+        }
+        if (timings) *timings = attempt;
+        err = "DirectML GPU 输入运行失败 (" + dml_err + ")，且 CPU 回退初始化失败 (" + cpu_err + ")";
+        return false;
+    }
+    if (timings) *timings = attempt;
+    err = "Detector::predict_gpu: " + run_err;
     return false;
 }
 

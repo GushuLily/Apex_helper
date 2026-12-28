@@ -72,7 +72,8 @@ target_include_directories(apex_core PUBLIC
     "${ORT_INCLUDE_DIR}")
 target_link_libraries(apex_core PUBLIC
     "${ORT_NATIVE_DIR}/onnxruntime.lib"
-    d3d11 dxgi d3dcompiler ws2_32 user32 gdi32 winmm shell32)
+    "${DML_DIR}/DirectML.lib"
+    d3d11 d3d12 dxgi d3dcompiler ws2_32 user32 gdi32 winmm shell32)
 # kmBox SDK 是第三方老式代码：单独降低警告级别。
 set_source_files_properties(${KMBOX_SOURCES} PROPERTIES COMPILE_FLAGS "/w")
 # kmboxNet.cpp 依赖标准头的传递包含（WIN32_LEAN_AND_MEAN 下不可用）；强制包含兼容头。

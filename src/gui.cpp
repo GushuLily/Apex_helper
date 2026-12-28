@@ -783,6 +783,22 @@ bool draw_tab_aim(OverlayApp& app, const engine::Status& st) {
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("5–95%%：EMA 系数；越小越平滑稳定，越大响应越快。");
     }
+    {
+        int target_fps = std::clamp(c.target_fps, config::kTargetFpsMin, config::kTargetFpsMax);
+        if (ImGui::SliderInt("推理目标帧率 (FPS)", &target_fps, config::kTargetFpsMin,
+                             config::kTargetFpsMax)) {
+            c.target_fps = target_fps;
+            changed = true;
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip(
+                "30–500 FPS（默认 240；500 近似不设限）。\n"
+                "aim 循环每帧预算 = 1000 / 目标帧率 ms：处理完（含等新帧）未用完预算就等待补齐，\n"
+                "超预算不追帧。用于按机器能力限制负载、让实际 FPS 可控；\n"
+                "抓屏线程不按显示器刷新率节拍设限，始终把最新帧放进邮箱（来不及消费的旧帧被覆盖）。");
+        }
+        ImGui::TextDisabled("目标帧率只限制推理/瞄准循环；显示器刷新率只是抓屏供给的客观上限。");
+    }
     int bone = (c.bone_preference == "chest") ? 1 : 0;
     if (ImGui::Combo("瞄准位置", &bone, "头部（框上 15%）\0胸部（框上 38%）\0")) {
         c.bone_preference = (bone == 1) ? "chest" : "head";
@@ -1226,8 +1242,9 @@ bool draw_tab_status(OverlayApp& app, const engine::Status& st) {
         if (st.ai_frames <= 0 && st.ai_fps <= 0.0) {
             ImGui::TextDisabled("尚无推理数据（等待模型就绪 / Apex 窗口 / 新帧）");
         } else {
-            ImGui::Text("推理 FPS：稳定 %.1f（3 秒滑动） · 当前 %.1f（1 秒 %d 帧） · 整帧间隔 %.2f ms",
-                        st.ai_fps_stable, st.ai_fps, st.ai_frames, st.ai_interval_ms);
+            ImGui::Text("推理 FPS：目标 %d · 实际 %.1f（3 秒滑动 %.1f · 1 秒 %d 帧）· 整帧间隔 %.2f ms",
+                        st.ai_target_fps, st.ai_fps, st.ai_fps_stable, st.ai_frames,
+                        st.ai_interval_ms);
             if (st.model_ready) {
                 ImGui::SameLine();
                 ImGui::TextColored(kTextAccent, " · %s · 输入 %d", st.provider.c_str(),
@@ -1244,6 +1261,7 @@ bool draw_tab_status(OverlayApp& app, const engine::Status& st) {
                 {"输出解码", st.ai_decode_ms},
                 {"后处理 过滤+NMS", st.ai_post_ms},
                 {"瞄准 + 输出", st.ai_aim_ms},
+                {"目标帧率限速等待", st.ai_pace_ms},
                 {"其他循环开销", st.ai_other_ms},
             };
             if (ImGui::BeginTable("##ai_timing", 3,
@@ -1266,12 +1284,58 @@ bool draw_tab_status(OverlayApp& app, const engine::Status& st) {
                 }
                 ImGui::EndTable();
             }
-            ImGui::TextDisabled("抓屏线程（与推理并行）：acquire 平均 %.2f ms · 覆盖丢弃旧帧 %llu",
-                                st.ai_acquire_ms, st.ai_capture_dropped);
         }
-        ImGui::TextDisabled("单位 ms；最近完整 ~1 秒窗口平均。上表为 aim 线程主动阶段，合计≈整帧间隔；");
-        ImGui::TextDisabled("抓屏 acquire 在独立线程运行，不计入合计，仅作并发参考。");
-        ImGui::TextDisabled("日志：_scratch/ai_timing.log（每行含各阶段 avg/max 与推理 FPS）。");
+        ImGui::TextDisabled("单位 ms；最近完整 ~1 秒窗口平均。上表为 aim 线程主动阶段（含目标帧率限速），合计≈整帧间隔。");
+        ImGui::TextDisabled("日志：_scratch/ai_timing.log（每行含各阶段 avg/max、抓屏分段与目标/实际 FPS）。");
+
+        // ---- 抓屏分段（独立线程）：固定 6 行，零拷贝路径的 gpu_copy/map_wait/memcpy 恒为 0 ----
+        ImGui::Spacing();
+        ImGui::SeparatorText("抓屏分段（抓屏线程，与推理并行）");
+        {
+            const char* path = st.ai_cap_path.empty() ? "—" : st.ai_cap_path.c_str();
+            ImGui::Text("路径：%s · 合计 %.2f ms/帧 · 覆盖丢弃旧帧 %llu", path,
+                        st.ai_acquire_ms, st.ai_capture_dropped);
+            if (st.ai_zero_copy) {
+                ImGui::SameLine();
+                ImGui::TextColored(kTextAccent, " · 零拷贝（无 staging/CPU 拷贝）");
+            }
+            struct CapTimingRow {
+                const char* label;
+                double ms;
+            };
+            const CapTimingRow cap_rows[] = {
+                {"等新帧 frame_wait", st.ai_cap_frame_wait_ms},
+                {"GPU 拷贝提交 gpu_copy", st.ai_cap_gpu_copy_ms},
+                {"Map 等待回读 map_wait", st.ai_cap_map_wait_ms},
+                {"CPU 拷贝 memcpy", st.ai_cap_memcpy_ms},
+                {"GPU 预处理 compute", st.ai_cap_gpu_preprocess_ms},
+                {"抓屏合计 acquire", st.ai_acquire_ms},
+            };
+            if (ImGui::BeginTable("##cap_timing", 2,
+                                  ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp |
+                                      ImGuiTableFlags_NoSavedSettings |
+                                      ImGuiTableFlags_BordersInnerV)) {
+                ImGui::TableSetupColumn("阶段", ImGuiTableColumnFlags_WidthStretch);
+                ImGui::TableSetupColumn("平均 ms", ImGuiTableColumnFlags_WidthFixed, 92.0f * s);
+                ImGui::TableHeadersRow();
+                for (const CapTimingRow& row : cap_rows) {
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn();
+                    ImGui::TextUnformatted(row.label);
+                    ImGui::TableNextColumn();
+                    ImGui::Text("%.3f", row.ms);
+                }
+                ImGui::EndTable();
+            }
+            ImGui::TextDisabled("AcquireNextFrame：调用 %llu 次 · 超时 %llu · 仅光标 %llu（最近 1 秒窗口）",
+                                st.ai_cap_attempts, st.ai_cap_timeouts, st.ai_cap_cursor_only);
+            if (!st.ai_gpu_note.empty()) {
+                ImGui::TextColored(kTextWarn, "零拷贝说明：%s", st.ai_gpu_note.c_str());
+            }
+            if (!st.ai_capture_env.empty()) {
+                ImGui::TextWrapped("抓屏环境：%s", st.ai_capture_env.c_str());
+            }
+        }
     }
     return changed;
 }

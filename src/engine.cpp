@@ -85,8 +85,18 @@ void reset_aim_fields(Status& s) {
     s.ai_post_ms = 0.0;
     s.ai_aim_ms = 0.0;
     s.ai_wait_ms = 0.0;
+    s.ai_pace_ms = 0.0;
     s.ai_other_ms = 0.0;
     s.ai_capture_dropped = 0;
+    s.ai_cap_frame_wait_ms = 0.0;
+    s.ai_cap_gpu_copy_ms = 0.0;
+    s.ai_cap_map_wait_ms = 0.0;
+    s.ai_cap_memcpy_ms = 0.0;
+    s.ai_cap_gpu_preprocess_ms = 0.0;
+    s.ai_cap_attempts = 0;
+    s.ai_cap_timeouts = 0;
+    s.ai_cap_cursor_only = 0;
+    s.ai_zero_copy = false;
 }
 
 // 模型内嵌类别表 -> 展示字符串（如 "0=敌人 · 1=队友 · 2=倒地 · 3=装置"）。
@@ -118,12 +128,13 @@ enum AiStage : int {
     kAiDecode,        // 输出张量解码
     kAiPost,          // 置信度过滤 + NMS + 模型输入像素 -> 画面像素
     kAiAim,           // Aim::update + 触发键轮询 + 鼠标输出调用
+    kAiPace,          // 推理目标帧率限速等待（预算 1000/target_fps）
     kAiOther,         // 其余循环/状态发布开销
     kAiStageCount
 };
 
 constexpr const char* kAiStageKeys[kAiStageCount] = {
-    "interval", "wait", "preprocess", "run", "decode", "post", "aim", "other"};
+    "interval", "wait", "preprocess", "run", "decode", "post", "aim", "pace", "other"};
 
 struct AiTimingWindow {
     Clock::time_point start{};
@@ -209,11 +220,14 @@ FILE* open_ai_timing_log() {
     const std::filesystem::path path = resolve_repo_log_path("APEX_AI_TIMING_LOG", "ai_timing.log");
     FILE* file = _wfopen(path.c_str(), L"wb");
     if (file == nullptr) return nullptr;
-    std::fputs("# apex_helper AI pipeline timing log v2 | steady_clock | milliseconds | one aggregated line per ~1s window\n", file);
-    std::fputs("# Capture runs on a background CaptureFeed thread (acquire + GPU crop + Map/readback); the aim thread consumes the latest frame. Active stages: wait (aim thread blocked for a fresh frame) + preprocess + run + decode + post + aim + other == interval.\n", file);
-    std::fputs("# cap_acquire_avg = capture thread acquire latency EMA (includes waiting for a new desktop frame + readback; runs concurrently, NOT part of the additive stage sum) | cap_dropped = mailbox frames overwritten because the consumer was slower | cap_produced = cumulative frames produced.\n", file);
-    std::fputs("# preprocess = letterbox + bilinear scale + normalize | run = Ort::Session::Run | decode = output decode | post = confidence filter + class-aware NMS + class stats + model->screen mapping | aim = class-priority filter + Aim::update + trigger poll + mouse output | other = loop/status overhead\n", file);
-    std::fputs("# fields: time frames elapsed_seconds fps fps_3s | provider fallback model dml_device build | cap_acquire_avg cap_dropped cap_produced | <stage>_avg <stage>_max ... | det_avg det_max cand_avg target_frames last_classes\n", file);
+    std::fputs("# apex_helper AI pipeline timing log v3 | steady_clock | milliseconds | one aggregated line per ~1s window\n", file);
+    std::fputs("# Capture runs on a background CaptureFeed thread; the aim thread consumes the latest frame. Active stages: wait (aim thread blocked for a fresh frame) + preprocess + run + decode + post + aim + pace + other == interval.\n", file);
+    std::fputs("# Capture path: zero-copy = DXGI frame texture -> D3D11 compute (crop/letterbox/normalize) -> shared structured buffer -> DML input (no staging Map, no CPU memcpy, no CPU preprocess, no upload); staging = CopySubresourceRegion -> Map -> CPU memcpy (fallback); gdi = PrintWindow/BitBlt.\n", file);
+    std::fputs("# cap_acquire_avg (per produced frame, 1s window) = cap_frame_wait_avg + cap_gpu_copy_avg + cap_map_wait_avg + cap_memcpy_avg + cap_gpu_pre_avg; capture thread runs concurrently and is NOT part of the additive aim stages. cap_frame_wait includes no-frame retry gaps; gpu_copy/map_wait/memcpy are 0 on the zero-copy path; gpu_pre = D3D11 compute submit + completion wait.\n", file);
+    std::fputs("# cap_path = zero-copy|staging|gdi | cap_dropped = mailbox frames overwritten before consumption | cap_produced = cumulative frames produced | cap_attempts/cap_timeouts/cap_cursor = AcquireNextFrame calls / no-frame timeouts / cursor-only updates in this window.\n", file);
+    std::fputs("# target_fps = configured inference-loop cap; pace = sleep added to fill the 1000/target_fps budget (not added when already over budget) | infer_input = gpu-shared|cpu. # capture_env lines carry display refresh, adapters, client/window state, timeout, GPU pool state.\n", file);
+    std::fputs("# preprocess = letterbox + bilinear scale + normalize (0 on the zero-copy path: done by the capture thread's GPU compute) | run = Ort::Session::Run | decode = output decode | post = confidence filter + class-aware NMS + class stats + model->screen mapping | aim = class-priority filter + Aim::update + trigger poll + mouse output | pace = target-fps limiter wait | other = loop/status overhead\n", file);
+    std::fputs("# fields: time frames elapsed_seconds fps fps_3s | provider fallback model dml_device build | output nms region client | target_fps infer_input | cap_path cap_acquire_avg cap_dropped cap_produced cap_frame_wait_avg cap_gpu_copy_avg cap_map_wait_avg cap_memcpy_avg cap_gpu_pre_avg cap_attempts cap_timeouts cap_cursor gpu_note | <stage>_avg <stage>_max ... | det_avg det_max cand_avg target_frames last_classes\n", file);
     std::fflush(file);
     return file;
 }
@@ -755,6 +769,15 @@ struct Engine::Impl {
         std::string applied_model_key;
         bool model_ok = false;
         Clock::time_point model_retry_after{};
+        // ---- 零拷贝 GPU 抓屏编排（aim 线程） ----
+        bool gpu_consumer_active = false;      // 已绑定抓屏共享缓冲并让抓屏线程产出 GPU 帧
+        std::uint64_t gpu_bound_generation = 0;
+        std::uint64_t gpu_bound_luid = 0;
+        std::uint64_t gpu_host_luid = 0;       // 最近一次看到的抓屏适配器（窗口暂关时保持，避免反复重建会话）
+        std::string gpu_input_mode = "cpu";    // "gpu-shared" | "cpu"（日志/状态用）
+        std::string gpu_note;                  // 零拷贝绑定失败原因（状态页“抓屏信息”）
+        std::string last_logged_env;
+        apex::CaptureFeedState prev_cap;       // 上一日志窗口的抓屏累计值（算窗口平均/次数）
 
         // AI 管线分段计时：日志句柄常驻，窗口 ~1s 聚合；pending_wait_ms 记录两次成功处理帧之间的等待
         // （抓帧失败轮询、循环尾部休眠、推理失败重试），并入下一帧的 interval。
@@ -764,6 +787,55 @@ struct Engine::Impl {
         StableFps ai_stable;
         double pending_wait_ms = 0.0;
         double ai_avg[kAiStageCount] = {};
+        struct CapWindow {
+            unsigned long long produced = 0;
+            unsigned long long attempts = 0;
+            unsigned long long timeouts = 0;
+            unsigned long long cursor_only = 0;
+            double acquire = 0.0;
+            double frame_wait = 0.0;
+            double gpu_copy = 0.0;
+            double map_wait = 0.0;
+            double memcpy = 0.0;
+            double gpu_pre = 0.0;
+        };
+        // 抓屏线程累计值 → 本窗口平均/次数（与推理统计窗口同节拍；prev_cap 在 flush_ai 里更新）。
+        auto cap_window = [&]() {
+            CapWindow w;
+            const apex::CaptureFeedState cs =
+                capture_feed ? capture_feed->state() : apex::CaptureFeedState{};
+            const unsigned long long dp =
+                cs.produced >= prev_cap.produced ? cs.produced - prev_cap.produced : 0;
+            w.produced = dp;
+            w.attempts = cs.attempts >= prev_cap.attempts ? cs.attempts - prev_cap.attempts : 0;
+            w.timeouts = cs.timeouts >= prev_cap.timeouts ? cs.timeouts - prev_cap.timeouts : 0;
+            w.cursor_only =
+                cs.cursor_only >= prev_cap.cursor_only ? cs.cursor_only - prev_cap.cursor_only : 0;
+            if (dp > 0) {
+                const double d = static_cast<double>(dp);
+                w.acquire = (cs.sum_acquire_ms - prev_cap.sum_acquire_ms) / d;
+                w.frame_wait = (cs.sum_frame_wait_ms - prev_cap.sum_frame_wait_ms) / d;
+                w.gpu_copy = (cs.sum_gpu_copy_ms - prev_cap.sum_gpu_copy_ms) / d;
+                w.map_wait = (cs.sum_map_wait_ms - prev_cap.sum_map_wait_ms) / d;
+                w.memcpy = (cs.sum_memcpy_ms - prev_cap.sum_memcpy_ms) / d;
+                w.gpu_pre = (cs.sum_gpu_preprocess_ms - prev_cap.sum_gpu_preprocess_ms) / d;
+            }
+            return w;
+        };
+        auto fill_gpu_binding = [](const apex::GpuInputPool& pool, apex::GpuInputBinding& b) {
+            b.ready = pool.ready;
+            b.adapter_luid = pool.adapter_luid;
+            b.generation = pool.generation;
+            b.model_size = pool.model_size;
+            b.input_255 = pool.input_255;
+            b.slot_count = pool.slot_count;
+            b.buffer_bytes = pool.buffer_bytes;
+            for (int i = 0;
+                 i < pool.slot_count && i < static_cast<int>(b.handles.size()); ++i) {
+                b.handles[static_cast<std::size_t>(i)] =
+                    static_cast<void*>(pool.handles[static_cast<std::size_t>(i)]);
+            }
+        };
         auto ai_meta = [&]() {
             const ConfigPtr cur = config_snapshot();
             const std::string fallback =
@@ -771,16 +843,25 @@ struct Engine::Impl {
                                                    : ai_one_line(detector.fallback_reason());
             const apex::CaptureFeedState cs =
                 capture_feed ? capture_feed->state() : apex::CaptureFeedState{};
+            const CapWindow cw = cap_window();
             return ai_format("provider=%s fallback=%s model_input=%d dml_device=%d build=%s | "
                              "output=%s nms=%s region=%dx%d@%d,%d client=%dx%d | "
-                             "cap_acquire_avg=%.3f cap_dropped=%llu cap_produced=%llu",
+                             "target_fps=%d infer_input=%s | "
+                             "cap_path=%s cap_acquire_avg=%.3f cap_dropped=%llu cap_produced=%llu | "
+                             "cap_frame_wait_avg=%.3f cap_gpu_copy_avg=%.3f cap_map_wait_avg=%.3f "
+                             "cap_memcpy_avg=%.3f cap_gpu_pre_avg=%.3f | "
+                             "cap_attempts=%llu cap_timeouts=%llu cap_cursor=%llu | gpu_note=%s",
                              detector.provider().empty() ? "-" : detector.provider().c_str(),
                              fallback.c_str(), detector.model_size(), cur->dml_device_id,
                              kBuildMode,
                              detector.output_is_end2end() ? "end2end" : "channels-first",
                              detector.output_is_end2end() ? "dedup" : "on", cs.width, cs.height,
                              cs.origin_x, cs.origin_y, cs.client_width, cs.client_height,
-                             cs.acquire_ms, cs.dropped, cs.produced);
+                             cur->target_fps, gpu_input_mode.c_str(),
+                             cs.path.empty() ? "-" : cs.path.c_str(), cw.acquire, cs.dropped,
+                             cs.produced, cw.frame_wait, cw.gpu_copy, cw.map_wait, cw.memcpy,
+                             cw.gpu_pre, cw.attempts, cw.timeouts, cw.cursor_only,
+                             gpu_note.empty() ? "-" : ai_one_line(gpu_note).c_str());
         };
         auto flush_ai = [&](Clock::time_point now) {
             int frames = 0;
@@ -792,22 +873,39 @@ struct Engine::Impl {
             }
             const apex::CaptureFeedState cs =
                 capture_feed ? capture_feed->state() : apex::CaptureFeedState{};
+            const CapWindow cw = cap_window();
+            const ConfigPtr cur = config_snapshot();
             update_status([&](Status& s) {
                 s.ai_fps = ai_fps;
                 s.ai_fps_stable = ai_fps_stable;
                 s.ai_frames = frames;
                 s.ai_model_size = detector.model_size();
                 s.ai_interval_ms = ai_avg[kAiInterval];
-                s.ai_acquire_ms = cs.acquire_ms;
+                s.ai_acquire_ms = cw.acquire;
+                s.ai_cap_frame_wait_ms = cw.frame_wait;
+                s.ai_cap_gpu_copy_ms = cw.gpu_copy;
+                s.ai_cap_map_wait_ms = cw.map_wait;
+                s.ai_cap_memcpy_ms = cw.memcpy;
+                s.ai_cap_gpu_preprocess_ms = cw.gpu_pre;
+                s.ai_cap_attempts = cw.attempts;
+                s.ai_cap_timeouts = cw.timeouts;
+                s.ai_cap_cursor_only = cw.cursor_only;
+                s.ai_cap_path = cs.path;
+                s.ai_zero_copy = cs.zero_copy;
+                s.ai_target_fps = cur->target_fps;
                 s.ai_preprocess_ms = ai_avg[kAiPreprocess];
                 s.ai_run_ms = ai_avg[kAiRun];
                 s.ai_decode_ms = ai_avg[kAiDecode];
                 s.ai_post_ms = ai_avg[kAiPost];
                 s.ai_aim_ms = ai_avg[kAiAim];
                 s.ai_wait_ms = ai_avg[kAiWait];
+                s.ai_pace_ms = ai_avg[kAiPace];
                 s.ai_other_ms = ai_avg[kAiOther];
                 s.ai_capture_dropped = cs.dropped;
+                s.ai_capture_env = cs.env;
+                s.ai_gpu_note = gpu_note;
             });
+            prev_cap = cs;
         };
 
         auto fps_window = Clock::now();
@@ -828,17 +926,48 @@ struct Engine::Impl {
             // 吸附范围同时决定中心检测区域边长；变化在抓屏线程下一次 acquire 生效（重建 staging）。
             if (capture_feed) capture_feed->set_fov_radius(static_cast<float>(c.fov_radius_px));
 
-            // ---------- 1) 模型：路径 / provider / 设备 / 归一化 变化时重建会话 ----------
+            // ---------- 1) 模型：路径 / provider / 设备 / 归一化 / 抓屏适配器 变化时重建会话 ----------
             const std::string model_path = config::resolve_path(exe_dir, c.model_path);
+            const bool want_gpu = c.provider != "cpu";
+            apex::CaptureGpuHost host_now = feed.gpu_host();
+            if (host_now.dxgi_ready && host_now.adapter_luid != 0) {
+                gpu_host_luid = host_now.adapter_luid;
+            }
+            if (want_gpu && !host_now.dxgi_ready && !model_ok) {
+                // 首次加载前给抓屏线程一点时间确定 DXGI 适配器（最多 400ms），
+                // 避免先建旧 DML 会话、抓到帧后再重建一次（模型加载较慢）。
+                const auto deadline = Clock::now() + std::chrono::milliseconds(400);
+                while (!host_now.dxgi_ready && Clock::now() < deadline &&
+                       !stop.load(std::memory_order_acquire)) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    host_now = feed.gpu_host();
+                }
+            }
+            const std::string host_key =
+                (want_gpu && gpu_host_luid != 0)
+                    ? ("gpu:" + std::to_string(gpu_host_luid))
+                    : std::string("nogpu");
             const std::string model_key = model_path + '\n' + c.provider + '\n' +
                                           std::to_string(c.dml_device_id) + '\n' +
-                                          (c.input_255 ? "1" : "0");
+                                          (c.input_255 ? "1" : "0") + '\n' + host_key;
             const bool model_changed = (model_key != applied_model_key);
             if (model_changed || (!model_ok && Clock::now() >= model_retry_after)) {
+                // 重建前关闭零拷贝输出；旧绑定随 detector.shutdown() 释放。
+                gpu_consumer_active = false;
+                gpu_input_mode = "cpu";
+                feed.enable_gpu_output(false);
+                gpu_bound_generation = 0;
+                gpu_bound_luid = 0;
                 detector.shutdown();
                 applied_model_key = model_key;
                 std::string init_err;
-                model_ok = detector.init(model_path, c.provider, c.dml_device_id, c.input_255, init_err);
+                apex::GpuSessionHost gpu_host;
+                if (want_gpu && gpu_host_luid != 0) {
+                    gpu_host.available = true;
+                    gpu_host.adapter_luid = gpu_host_luid;
+                }
+                model_ok = detector.init(model_path, c.provider, c.dml_device_id, c.input_255,
+                                         init_err, gpu_host.available ? &gpu_host : nullptr);
                 if (model_ok) {
                     ai_win = AiTimingWindow{};
                     ai_win.start = Clock::now();
@@ -865,7 +994,51 @@ struct Engine::Impl {
                         s.ai_model_size = detector.model_size();
                         s.model_error.clear();
                     });
+
+                    // ---- 零拷贝 GPU 输入：下发模型规格 → 等抓屏池就绪 → 绑定共享缓冲 ----
+                    gpu_note.clear();
+                    if (detector.provider() == "directml" && detector.gpu_capable() && want_gpu &&
+                        host_now.dxgi_ready && host_now.adapter_luid != 0) {
+                        feed.configure_gpu_input(detector.model_size(), c.input_255);
+                        apex::GpuInputPool pool;
+                        const auto pool_deadline = Clock::now() + std::chrono::milliseconds(2000);
+                        for (;;) {
+                            pool = feed.gpu_output();
+                            if (pool.ready && pool.adapter_luid == host_now.adapter_luid &&
+                                pool.model_size == detector.model_size() &&
+                                pool.input_255 == c.input_255) {
+                                break;
+                            }
+                            if (Clock::now() >= pool_deadline ||
+                                stop.load(std::memory_order_acquire)) {
+                                break;
+                            }
+                            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                        }
+                        apex::GpuInputBinding binding;
+                        fill_gpu_binding(pool, binding);
+                        std::string bind_err;
+                        if (pool.ready && detector.bind_gpu_input(binding, bind_err)) {
+                            gpu_consumer_active = true;
+                            gpu_input_mode = "gpu-shared";
+                            gpu_bound_generation = pool.generation;
+                            gpu_bound_luid = pool.adapter_luid;
+                            feed.enable_gpu_output(true);
+                        } else {
+                            gpu_note = pool.ready ? ("零拷贝绑定失败: " + bind_err)
+                                                  : std::string("零拷贝输入池未就绪（等待超时）");
+                            feed.configure_gpu_input(0, false);
+                        }
+                    } else {
+                        if (detector.provider() == "directml" && !detector.gpu_capable()) {
+                            gpu_note = detector.fallback_reason().empty()
+                                           ? std::string("当前 DML 会话非零拷贝会话（CPU 输入）")
+                                           : detector.fallback_reason();
+                        }
+                        feed.configure_gpu_input(0, false);
+                    }
                 } else {
+                    feed.configure_gpu_input(0, false);
                     model_retry_after = Clock::now() + std::chrono::milliseconds(1000);
                     aim.set_trigger(false);
                     update_status([&](Status& s) {
@@ -888,10 +1061,90 @@ struct Engine::Impl {
                 continue;
             }
 
+            // 抓屏环境诊断：首次/发生变化时写 ai_timing.log 注释行并更新状态页（客户日志可直接定位）。
+            {
+                const apex::CaptureFeedState cs_env = feed.state();
+                if (!cs_env.env.empty() && cs_env.env != last_logged_env) {
+                    last_logged_env = cs_env.env;
+                    if (ai_log != nullptr) {
+                        std::fprintf(ai_log, "# capture_env: %s\n", cs_env.env.c_str());
+                        std::fflush(ai_log);
+                    }
+                    update_status([&](Status& s) { s.ai_capture_env = cs_env.env; });
+                }
+            }
+
+            // ---------- 1b) 零拷贝绑定维护：池重建（access lost）/ 适配器变化 / 运行期回退 ----------
+            if (detector.provider() != "directml" || !detector.gpu_capable()) {
+                if (gpu_consumer_active) {
+                    gpu_consumer_active = false;
+                    gpu_input_mode = "cpu";
+                    feed.enable_gpu_output(false);
+                    if (gpu_note.empty()) gpu_note = detector.fallback_reason();
+                }
+            } else if (gpu_consumer_active) {
+                const apex::CaptureGpuHost h = feed.gpu_host();
+                const apex::GpuInputPool p = feed.gpu_output();
+                if (!p.ready || !h.dxgi_ready || p.adapter_luid != gpu_bound_luid ||
+                    h.adapter_luid != gpu_bound_luid) {
+                    // 抓屏池/适配器失效（access lost、回退 GDI、窗口换显示器）：先退回 CPU 抓屏帧；
+                    // 适配器变化时 host_key 变化会在下一轮触发会话重建。
+                    gpu_consumer_active = false;
+                    gpu_input_mode = "cpu";
+                    feed.enable_gpu_output(false);
+                    gpu_note = "zero-copy lost (capture pool/adapter changed), fallback to CPU frames";
+                } else if (p.generation != gpu_bound_generation) {
+                    // 同一适配器上抓屏池重建（例如 access lost 后重新 DuplicateOutput）：重新绑定句柄。
+                    apex::GpuInputBinding binding;
+                    fill_gpu_binding(p, binding);
+                    std::string be;
+                    if (detector.bind_gpu_input(binding, be)) {
+                        gpu_bound_generation = p.generation;
+                        gpu_note.clear();
+                    } else {
+                        gpu_consumer_active = false;
+                        gpu_input_mode = "cpu";
+                        feed.enable_gpu_output(false);
+                        feed.configure_gpu_input(0, false);
+                        gpu_note = "零拷贝重绑失败: " + be;
+                    }
+                }
+            } else {
+                // 尚未启用：池就绪且规格匹配时尝试绑定（覆盖抓屏池晚就绪/恢复后的重新启用）。
+                const apex::CaptureGpuHost h = feed.gpu_host();
+                const apex::GpuInputPool p = feed.gpu_output();
+                if (h.dxgi_ready && p.ready && p.adapter_luid == h.adapter_luid &&
+                    p.model_size == detector.model_size() && p.input_255 == c.input_255) {
+                    apex::GpuInputBinding binding;
+                    fill_gpu_binding(p, binding);
+                    std::string be;
+                    if (detector.bind_gpu_input(binding, be)) {
+                        gpu_consumer_active = true;
+                        gpu_input_mode = "gpu-shared";
+                        gpu_bound_generation = p.generation;
+                        gpu_bound_luid = p.adapter_luid;
+                        gpu_note.clear();
+                        feed.enable_gpu_output(true);
+                    } else {
+                        gpu_note = "零拷贝绑定失败: " + be;
+                        feed.configure_gpu_input(0, false);
+                    }
+                }
+            }
+
             // ---------- 2) 等抓屏线程供给最新帧（CaptureFeed；抓帧/回读与推理并行） ----------
+            // 零拷贝已启用时取 GPU 槽位（元数据 + 共享缓冲索引），否则取 CPU 帧。
             // 每 100ms 超时醒来一次：无窗口/抓屏失败/最小化时仍能刷新状态页并及时响应 stop。
             const Clock::time_point consume_start = Clock::now();
-            const auto consumed = feed.consume(frame, 100);
+            apex::GpuFrame gframe;
+            bool used_gpu = false;
+            apex::CaptureFeed::Consume consumed = apex::CaptureFeed::Consume::Timeout;
+            if (gpu_consumer_active) {
+                consumed = feed.consume_gpu(gframe, 100);
+                used_gpu = consumed == apex::CaptureFeed::Consume::Frame;
+            } else {
+                consumed = feed.consume(frame, 100);
+            }
             const Clock::time_point frame_arrival = Clock::now();
             if (consumed == apex::CaptureFeed::Consume::Stopped) break;
             if (consumed == apex::CaptureFeed::Consume::Timeout) {
@@ -928,12 +1181,38 @@ struct Engine::Impl {
             const apex::CaptureFeedState cs = feed.state();
             last_frame_time = frame_arrival;
 
+            if (used_gpu) {
+                // GPU 帧没有 CPU 像素：用元数据填充几何字段（推理从共享缓冲取数，不读 frame.pixels）。
+                frame.width = gframe.width;
+                frame.height = gframe.height;
+                frame.origin_x = gframe.origin_x;
+                frame.origin_y = gframe.origin_y;
+                frame.client_width = gframe.client_width;
+                frame.client_height = gframe.client_height;
+            }
+
             // ---------- 4) 推理 ----------
             const auto infer_start = Clock::now();
             apex::PredictTimings predict_times;
             std::string predict_err;
-            if (!detector.predict(frame.pixels.data(), frame.width, frame.height, raw, predict_err,
-                                  &predict_times)) {
+            bool predict_ok = false;
+            if (used_gpu) {
+                predict_ok = detector.predict_gpu(gframe.slot, raw, predict_err, &predict_times);
+                // Run 同步返回（输出已回读 CPU），槽位可立即归还抓屏线程复用。
+                feed.release_gpu(gframe.slot, gframe.generation);
+                if (!predict_ok && detector.provider() != "directml") {
+                    // 运行期 DML 失败 → Detector 已重建 CPU 会话；关闭零拷贝，后续用 CPU 抓屏帧。
+                    gpu_consumer_active = false;
+                    gpu_input_mode = "cpu";
+                    feed.enable_gpu_output(false);
+                    feed.configure_gpu_input(0, false);
+                    gpu_note = "DirectML 运行失败，已回退 CPU 推理";
+                }
+            } else {
+                predict_ok = detector.predict(frame.pixels.data(), frame.width, frame.height, raw,
+                                              predict_err, &predict_times);
+            }
+            if (!predict_ok) {
                 aim.set_trigger(false);
                 update_status([&](Status& s) {
                     // 运行期回退（auto 模式下 DML 失败后重建 CPU 会话）可能改变 provider/原因，需刷新。
@@ -1051,8 +1330,10 @@ struct Engine::Impl {
             }
             const double aim_ms = ms_between(aim_start, Clock::now());
             // 诊断转储（默认关闭；仅当 _scratch/det_dump.on 存在时写入，位于计时区外，不改变正常路径指标）。
-            det_dump.frame(frame, raw, kept, screen, aim_input, out, detector.model_size(),
-                           end2end_output, true, conf, crosshair_x, crosshair_y);
+            if (!used_gpu) {
+                det_dump.frame(frame, raw, kept, screen, aim_input, out, detector.model_size(),
+                               end2end_output, true, conf, crosshair_x, crosshair_y);
+            }
 
             // ---------- 7) 帧率统计（0.5s 窗口） ----------
             ++fps_frames;
@@ -1122,21 +1403,40 @@ struct Engine::Impl {
                 s.output_ok = output_ok;
             });
 
-            // ---------- 9) AI 管线分段计时：本帧各阶段入窗口，秒到点写 ai_timing.log + 发布状态 ----------
+            // ---------- 9) 目标帧率限速 + AI 管线分段计时 ----------
             {
+                // 目标帧率：整帧预算 1000/target_fps（含等新帧与全部处理）；忙完未用完就等待补齐，
+                // 超预算不追帧。抓屏线程独立运行，不按刷新率设限，始终用最新帧覆盖邮箱旧帧。
+                const int target_fps =
+                    std::clamp(c.target_fps, config::kTargetFpsMin, config::kTargetFpsMax);
+                const double budget_ms = 1000.0 / static_cast<double>(target_fps);
+                double pace_ms = 0.0;
+                const double work_ms = ms_between(iter_start, Clock::now());
+                if (work_ms < budget_ms) {
+                    const double remain_ms = budget_ms - work_ms;
+                    const auto pace_start = Clock::now();
+                    for (;;) {
+                        if (stop.load(std::memory_order_acquire)) break;
+                        const double left_ms = remain_ms - ms_between(pace_start, Clock::now());
+                        if (left_ms <= 0.05) break;
+                        const auto chunk = std::clamp(static_cast<int>(std::ceil(left_ms)), 1, 5);
+                        std::this_thread::sleep_for(std::chrono::milliseconds(chunk));
+                    }
+                    pace_ms = ms_between(pace_start, Clock::now());
+                }
                 const double frame_work_ms = ms_between(iter_start, Clock::now());
                 const double interval_ms = pending_wait_ms + frame_work_ms;
                 // wait = aim 线程等待新帧（含本轮 consume 阻塞 + 之前的超时等待）；其余为处理阶段。
                 const double wait_total_ms = pending_wait_ms + consume_wait_ms;
                 const double measured_ms = wait_total_ms + predict_times.preprocess_ms +
                                            predict_times.run_ms + predict_times.decode_ms +
-                                           post_ms + aim_ms;
+                                           post_ms + aim_ms + pace_ms;
                 double other_ms = interval_ms - measured_ms;
                 if (other_ms < 0.0) other_ms = 0.0;
                 const double ai_sample[kAiStageCount] = {
                     interval_ms, wait_total_ms, predict_times.preprocess_ms,
                     predict_times.run_ms, predict_times.decode_ms, post_ms,
-                    aim_ms, other_ms};
+                    aim_ms, pace_ms, other_ms};
                 // 多目标/多类别观测（26s 模型实机核对：检出数、候选数、类别分布、命中帧数）。
                 const int det_count = static_cast<int>(screen.size());
                 ai_win.det_sum += det_count;
@@ -1149,7 +1449,7 @@ struct Engine::Impl {
                 flush_ai(Clock::now());
             }
 
-            // 抓屏节拍/回退降速由 CaptureFeed 线程负责；aim 线程不再额外 sleep。
+            // 抓屏节拍/回退降速由 CaptureFeed 线程负责；aim 线程只按目标帧率补齐预算。
         }
 
         if (ai_log != nullptr) {

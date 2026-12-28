@@ -4,6 +4,7 @@
   "provider": "auto",
   "dml_device_id": 0,
   "conf_threshold": 0.35,
+  "target_fps": 240,
   "fov_radius_px": 100.0,
   "aim_strength": 0.57,
   "smoothing": 0.54,

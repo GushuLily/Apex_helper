@@ -74,6 +74,7 @@ json to_json(const AppConfig& c) {
     j["provider"] = c.provider;
     j["dml_device_id"] = c.dml_device_id;
     j["conf_threshold"] = c.conf_threshold;
+    j["target_fps"] = c.target_fps;
 
     j["fov_radius_px"] = c.fov_radius_px;
     j["aim_strength"] = c.aim_strength;
@@ -118,6 +119,7 @@ void clamp(AppConfig& c) {
 
     c.dml_device_id = std::clamp(c.dml_device_id, 0, 16);
     c.conf_threshold = clamp_d(c.conf_threshold, 0.01, 0.99, d.conf_threshold);
+    c.target_fps = std::clamp(c.target_fps, kTargetFpsMin, kTargetFpsMax);
 
     c.fov_radius_px = clamp_d(c.fov_radius_px, apex::kAimFovMinPx, apex::kAimFovMaxPx, d.fov_radius_px);
     c.aim_strength = clamp_d(c.aim_strength, 0.05, 1.0, d.aim_strength);
@@ -173,6 +175,7 @@ bool load_config(const std::string& path, AppConfig& out, std::string& err) {
     c.provider = get_or(j, "provider", c.provider);
     c.dml_device_id = get_or(j, "dml_device_id", c.dml_device_id);
     c.conf_threshold = get_or(j, "conf_threshold", c.conf_threshold);
+    c.target_fps = get_or(j, "target_fps", c.target_fps);
 
     c.fov_radius_px = get_or(j, "fov_radius_px", c.fov_radius_px);
     c.aim_strength = get_or(j, "aim_strength", c.aim_strength);
