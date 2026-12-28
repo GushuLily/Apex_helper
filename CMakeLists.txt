@@ -99,8 +99,9 @@ add_custom_command(TARGET apex_helper POST_BUILD
         "$<TARGET_FILE_DIR:apex_helper>"
     COMMENT "Deploying ORT/DirectML/DXC runtime DLLs next to apex_helper.exe")
 # 默认相对路径（模型 / autoexec.cfg）相对 exe 目录解析：若根目录存在则复制到 exe 旁。
-# 默认随包模型是 26m 多类别模型（apex_v26m_416.onnx，416 输入）；模型是二进制大文件，
-# 若根目录缺失则不复制、也不让构建失败（此时由用户按 config.json 的 model_path 自备模型）。
+# 默认随包模型是 26m 多类别 FP16 模型（apex_v26m_416_fp16.onnx，416 输入；run 约快 2–3 倍），
+# 同时复制 FP32 模型 apex_v26m_416.onnx 作为回退（FP16 缺失/加载失败时引擎自动回退）。
+# 模型是二进制大文件，若根目录缺失则不复制、也不让构建失败（此时由用户按 config.json 的 model_path 自备模型）。
 if(EXISTS "${CMAKE_SOURCE_DIR}/apex_v26m_416.onnx")
     add_custom_command(TARGET apex_helper POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
@@ -110,6 +111,16 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/apex_v26m_416.onnx")
 else()
     message(WARNING "Default model apex_v26m_416.onnx not found in ${CMAKE_SOURCE_DIR}; "
                     "exe will be built without a bundled model (tests may fail until a model is provided).")
+endif()
+if(EXISTS "${CMAKE_SOURCE_DIR}/apex_v26m_416_fp16.onnx")
+    add_custom_command(TARGET apex_helper POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_SOURCE_DIR}/apex_v26m_416_fp16.onnx"
+            "$<TARGET_FILE_DIR:apex_helper>"
+        COMMENT "Copying apex_v26m_416_fp16.onnx next to apex_helper.exe")
+else()
+    message(WARNING "Default FP16 model apex_v26m_416_fp16.onnx not found in ${CMAKE_SOURCE_DIR}; "
+                    "exe will be packaged without the FP16 default model (FP32 fallback only).")
 endif()
 if(EXISTS "${CMAKE_SOURCE_DIR}/autoexec.cfg")
     add_custom_command(TARGET apex_helper POST_BUILD

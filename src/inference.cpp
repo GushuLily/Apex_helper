@@ -509,6 +509,10 @@ bool create_same_adapter_dml(const GpuSessionHost& host, ComPtr<ID3D12Device>& d
     D3D12_COMMAND_QUEUE_DESC qd{};
     qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     qd.Flags = D3D12_COMMAND_QUEUE_FLAG_DISABLE_GPU_TIMEOUT;
+    // 推理是与游戏共用 GPU 的低延迟小负载：高优先级队列降低对局中命令被游戏渲染挤压的尾延迟。
+    // 空载回放 FP16 run 均值 3.20→3.08ms（含下一行的 spin 合计约 -3.8%，两轮 15s 交叉）；
+    // 实机 ABBA 对照 run 均值 3.79→3.49ms、p95 7.18→6.99ms。
+    qd.Priority = D3D12_COMMAND_QUEUE_PRIORITY_HIGH;
     hr = dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue));
     if (FAILED(hr)) {
         err = "CreateCommandQueue failed (0x" + std::to_string(static_cast<unsigned>(hr)) + ")";
@@ -550,6 +554,13 @@ bool build_session(Detector::Impl& im, bool use_dml, const GpuSessionHost* host,
         const OrtDmlApi* dml_api = nullptr;
         bool gpu_session = false;
         if (use_dml) {
+            // 会话调优（实测见 _scratch/bench_opt）：DML 等 GPU 完成时让 CPU 自旋而非阻塞唤醒，
+            // 降低等待唤醒延迟（与高优先级队列合计：空载 FP16 run 3.20→3.08ms，实机 3.79→3.49ms）。
+            // 以下保持默认、实测不可关：
+            //   - 图融合：关闭（ep.dml.disable_graph_fusion=1）后 FP16 run 从 ~3.1ms 退化到 ~9.9ms；
+            //   - DML 内存 arena：关闭（ep.dml.disable_memory_arena=1）后退化到 ~7.2ms；
+            //   - graph capture：要求全部节点分区到 DML，本模型 Shape/Mod 在 CPU 上，启用即会话创建失败。
+            options.AddConfigEntry("ep.dml.enable_cpu_sync_spinning", "1");
             if (host != nullptr && host->available) {
                 std::string gpu_err;
                 if (!create_same_adapter_dml(*host, dev12, queue, dml, dml_api, gpu_err)) {

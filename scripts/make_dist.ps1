@@ -9,13 +9,16 @@
 #   apex_helper.exe（Release 构建，内嵌 requireAdministrator 清单）
 #   onnxruntime.dll / onnxruntime_providers_shared.dll / DirectML.dll / dxcompiler.dll / dxil.dll
 #   vcruntime140.dll / vcruntime140_1.dll / msvcp140.dll / msvcp140_1.dll（app-local VC++ 运行库）
-#   apex_v26m_416.onnx（默认模型，约 77.8 MiB）、autoexec.cfg、config.json（默认配置模板）、安装教学.md
+#   apex_v26m_416_fp16.onnx（默认 FP16 模型，约 39.0 MiB）、apex_v26m_416.onnx（FP32 回退模型，约 77.8 MiB）、
+#   autoexec.cfg、config.json（默认配置模板）、安装教学.md
 #
 # 参数：
 #   -BuildDir  Release 输出目录，默认 build-release\bin
 #   -OutDir    输出目录，默认 dist（会被清空重建）
-#   -Model     随包模型文件名（必须位于 BuildDir 中且为单文件名），默认 apex_v26m_416.onnx；
-#              若与模板 config.json 的 model_path 不同，脚本会自动改写包内 model_path。
+#   -Model         随包默认模型文件名（必须位于 BuildDir 中且为单文件名），默认 apex_v26m_416_fp16.onnx；
+#                  若与模板 config.json 的 model_path 不同，脚本会自动改写包内 model_path。
+#   -FallbackModel FP32 回退模型文件名（随包附带，默认 FP16 模型的回退）；未指定时，若 -Model 以
+#                  _fp16.onnx 结尾则自动取同名的 .onnx（apex_v26m_416.onnx）；其他模型默认不附带。
 #
 # 前置：先构建 Release，例如：
 #   cmake --preset x64-release
@@ -31,7 +34,8 @@
 param(
     [string]$BuildDir = "",
     [string]$OutDir = "",
-    [string]$Model = "apex_v26m_416.onnx"
+    [string]$Model = "apex_v26m_416_fp16.onnx",
+    [string]$FallbackModel = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -77,7 +81,23 @@ $modelLeaf = Split-Path -Leaf $Model
 if (-not $modelLeaf -or $modelLeaf -ne $Model) {
     throw "-Model 只接受 BuildDir 内的单文件名（例如 Apex.onnx 或 apex_v26s_320.onnx），当前: $Model"
 }
-$requiredInBuild = @("apex_helper.exe", "autoexec.cfg") + $runtimeDlls + @($Model)
+# FP32 回退模型：默认跟随 _fp16.onnx 默认模型（apex_v26m_416_fp16.onnx -> apex_v26m_416.onnx）。
+if (-not $FallbackModel -and ($Model -match "_fp16\.onnx$")) {
+    $FallbackModel = $Model -replace "_fp16\.onnx$", ".onnx"
+}
+$extraModels = @()
+if ($FallbackModel -and ($FallbackModel -ne $Model)) {
+    $fallbackLeaf = Split-Path -Leaf $FallbackModel
+    if (-not $fallbackLeaf -or $fallbackLeaf -ne $FallbackModel) {
+        throw "-FallbackModel 只接受 BuildDir 内的单文件名，当前: $FallbackModel"
+    }
+    if (Test-Path -LiteralPath (Join-Path $BuildDir $FallbackModel) -PathType Leaf) {
+        $extraModels += $FallbackModel
+    } else {
+        Write-Warning "回退模型 $FallbackModel 不在 BuildDir 中，分发包将不带 FP32 回退模型。"
+    }
+}
+$requiredInBuild = @("apex_helper.exe", "autoexec.cfg") + $runtimeDlls + @($Model) + $extraModels
 foreach ($name in $requiredInBuild) {
     if (-not (Test-Path -LiteralPath (Join-Path $BuildDir $name) -PathType Leaf)) {
         throw "缺少文件: $(Join-Path $BuildDir $name)。请先构建 Release（见脚本头部注释）。"
@@ -99,7 +119,7 @@ Write-Host "[dist] 输出目录: $OutFull"
 
 # ---- 2) 拷贝 Release exe、第三方 DLL、模型、autoexec ----
 $copied = New-Object System.Collections.Generic.List[string]
-foreach ($name in @("apex_helper.exe") + $runtimeDlls + @($Model, "autoexec.cfg")) {
+foreach ($name in @("apex_helper.exe") + $runtimeDlls + @($Model) + $extraModels + @("autoexec.cfg")) {
     Copy-Item -LiteralPath (Join-Path $BuildDir $name) -Destination (Join-Path $OutFull $name) -Force
     $copied.Add($name)
 }

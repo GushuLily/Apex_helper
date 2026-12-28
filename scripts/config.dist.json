@@ -1,5 +1,5 @@
 {
-  "model_path": "apex_v26m_416.onnx",
+  "model_path": "apex_v26m_416_fp16.onnx",
   "input_255": false,
   "provider": "auto",
   "dml_device_id": 0,

@@ -211,6 +211,29 @@ std::string path_to_utf8(const std::filesystem::path& p) {
     return std::string(u.begin(), u.end());
 }
 
+// 取 UTF-8 路径的文件名部分（仅用于状态/日志展示）。
+std::string utf8_filename(const std::string& path) {
+    const std::size_t pos = path.find_last_of("/\\");
+    return pos == std::string::npos ? path : path.substr(pos + 1);
+}
+
+// FP16 默认模型回退：配置路径以 "_fp16.onnx" 结尾、且同目录存在对应 FP32 模型
+// （apex_v26m_416_fp16.onnx -> apex_v26m_416.onnx）时返回该 FP32 路径，否则返回空串。
+// 仅用于默认 FP16 模型缺失/加载失败时的自动回退；用户自定义的其他模型不受影响。
+std::string fp32_fallback_model_path(const std::string& model_path) {
+    constexpr std::size_t kSuffixLen = 10;  // "_fp16.onnx"
+    if (model_path.size() <= kSuffixLen ||
+        model_path.compare(model_path.size() - kSuffixLen, kSuffixLen, "_fp16.onnx") != 0) {
+        return {};
+    }
+    const std::string candidate = model_path.substr(0, model_path.size() - kSuffixLen) + ".onnx";
+    const std::filesystem::path candidate_path(
+        std::u8string(reinterpret_cast<const char8_t*>(candidate.data()), candidate.size()));
+    std::error_code ec;
+    if (!std::filesystem::exists(candidate_path, ec) || ec) return {};
+    return candidate;
+}
+
 std::string strafe_emit_log_path() {
     return path_to_utf8(resolve_repo_log_path("APEX_STRAFE_EMIT_LOG", "strafe_emit.log"));
 }
@@ -776,6 +799,14 @@ struct Engine::Impl {
         std::uint64_t gpu_host_luid = 0;       // 最近一次看到的抓屏适配器（窗口暂关时保持，避免反复重建会话）
         std::string gpu_input_mode = "cpu";    // "gpu-shared" | "cpu"（日志/状态用）
         std::string gpu_note;                  // 零拷贝绑定失败原因（状态页“抓屏信息”）
+        // FP16 默认模型加载失败、已回退 FP32 时的说明（状态页“回退原因”）；空串=未回退。
+        std::string model_fallback_note;
+        auto fallback_reason_text = [&]() {
+            const std::string provider_note = detector.fallback_reason();
+            if (model_fallback_note.empty()) return provider_note;
+            return provider_note.empty() ? model_fallback_note
+                                         : (model_fallback_note + "；" + provider_note);
+        };
         std::string last_logged_env;
         apex::CaptureFeedState prev_cap;       // 上一日志窗口的抓屏累计值（算窗口平均/次数）
 
@@ -839,8 +870,7 @@ struct Engine::Impl {
         auto ai_meta = [&]() {
             const ConfigPtr cur = config_snapshot();
             const std::string fallback =
-                detector.fallback_reason().empty() ? std::string("-")
-                                                   : ai_one_line(detector.fallback_reason());
+                fallback_reason_text().empty() ? std::string("-") : ai_one_line(fallback_reason_text());
             const apex::CaptureFeedState cs =
                 capture_feed ? capture_feed->state() : apex::CaptureFeedState{};
             const CapWindow cw = cap_window();
@@ -960,6 +990,7 @@ struct Engine::Impl {
                 gpu_bound_luid = 0;
                 detector.shutdown();
                 applied_model_key = model_key;
+                model_fallback_note.clear();
                 std::string init_err;
                 apex::GpuSessionHost gpu_host;
                 if (want_gpu && gpu_host_luid != 0) {
@@ -968,6 +999,23 @@ struct Engine::Impl {
                 }
                 model_ok = detector.init(model_path, c.provider, c.dml_device_id, c.input_255,
                                          init_err, gpu_host.available ? &gpu_host : nullptr);
+                // 默认 FP16 模型文件缺失或会话加载失败时，自动回退同目录 FP32 模型并保留可用性。
+                if (!model_ok) {
+                    const std::string fp32_path = fp32_fallback_model_path(model_path);
+                    if (!fp32_path.empty()) {
+                        std::string fp32_err;
+                        if (detector.init(fp32_path, c.provider, c.dml_device_id, c.input_255, fp32_err,
+                                          gpu_host.available ? &gpu_host : nullptr)) {
+                            std::string reason = init_err;
+                            if (reason.size() > 160) reason = reason.substr(0, 160) + "...";
+                            model_fallback_note = "FP16 模型加载失败，已回退 FP32 模型 " +
+                                                  utf8_filename(fp32_path) + "（" + reason + "）";
+                            model_ok = true;
+                        } else {
+                            init_err += "；FP32 回退模型也失败: " + fp32_err;
+                        }
+                    }
+                }
                 if (model_ok) {
                     ai_win = AiTimingWindow{};
                     ai_win.start = Clock::now();
@@ -989,7 +1037,7 @@ struct Engine::Impl {
                         s.model_ready = true;
                         s.provider = detector.provider();
                         s.output_layout = detector.output_layout();
-                        s.fallback_reason = detector.fallback_reason();
+                        s.fallback_reason = fallback_reason_text();
                         s.model_classes = model_classes_text(detector);
                         s.ai_model_size = detector.model_size();
                         s.model_error.clear();
@@ -1219,7 +1267,7 @@ struct Engine::Impl {
                     s.model_ready = detector.ready();
                     s.provider = detector.provider();
                     s.output_layout = detector.output_layout();
-                    s.fallback_reason = detector.fallback_reason();
+                    s.fallback_reason = fallback_reason_text();
                     s.model_error = predict_err;
                     s.fps = 0.0;
                     s.trigger_down = false;
@@ -1360,7 +1408,7 @@ struct Engine::Impl {
                 s.model_ready = detector.ready();
                 s.provider = detector.provider();
                 s.output_layout = detector.output_layout();
-                s.fallback_reason = detector.fallback_reason();
+                s.fallback_reason = fallback_reason_text();
                 s.model_classes = model_classes_text(detector);
                 s.model_error.clear();
                 s.fps = fps;
