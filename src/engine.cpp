@@ -88,6 +88,8 @@ void reset_aim_fields(Status& s) {
     s.ai_pace_ms = 0.0;
     s.ai_other_ms = 0.0;
     s.ai_capture_dropped = 0;
+    s.ai_cap_reused = 0;
+    s.ai_cap_reuse_age_ms = 0.0;
     s.ai_cap_frame_wait_ms = 0.0;
     s.ai_cap_gpu_copy_ms = 0.0;
     s.ai_cap_map_wait_ms = 0.0;
@@ -122,7 +124,7 @@ std::string class_label(const apex::Detector& det, int id) {
 // 抓屏线程的 acquire 耗时与丢帧数单独作为并发参考字段（cap_acquire/cap_dropped）。
 enum AiStage : int {
     kAiInterval = 0,  // 相邻已处理帧的完整间隔（等待新帧 + 全部处理 + 循环开销）
-    kAiWait,          // aim 线程阻塞等待 CaptureFeed 新帧（含抓屏节拍/超时唤醒）
+    kAiWait,          // aim 线程等待 CaptureFeed 新帧（无可复用旧帧时才阻塞；复用旧帧时≈0）
     kAiPreprocess,    // letterbox + CPU 双线性缩放 + 归一化
     kAiRun,           // Ort::Session::Run
     kAiDecode,        // 输出张量解码
@@ -243,14 +245,15 @@ FILE* open_ai_timing_log() {
     const std::filesystem::path path = resolve_repo_log_path("APEX_AI_TIMING_LOG", "ai_timing.log");
     FILE* file = _wfopen(path.c_str(), L"wb");
     if (file == nullptr) return nullptr;
-    std::fputs("# apex_helper AI pipeline timing log v3 | steady_clock | milliseconds | one aggregated line per ~1s window\n", file);
-    std::fputs("# Capture runs on a background CaptureFeed thread; the aim thread consumes the latest frame. Active stages: wait (aim thread blocked for a fresh frame) + preprocess + run + decode + post + aim + pace + other == interval.\n", file);
+    std::fputs("# apex_helper AI pipeline timing log v4 | steady_clock | milliseconds | one aggregated line per ~1s window\n", file);
+    std::fputs("# frames/fps count every processed aim iteration, including reused frames (same frame processed again when no new one was ready; immediate, no wait); cap_reused is the reused subset. cap_produced/cap_dropped count capture-mailbox frames only.\n", file);
+    std::fputs("# Capture runs on a background CaptureFeed thread; the aim thread consumes the latest frame, and when no new frame is ready it reuses the last consumed frame immediately (no wait). Active stages: wait (aim thread blocked for a first/next frame only when no reusable frame exists; ~0 on reused iterations) + preprocess + run + decode + post + aim + pace + other == interval.\n", file);
     std::fputs("# Capture path: zero-copy = DXGI frame texture -> D3D11 compute (crop/letterbox/normalize) -> shared structured buffer -> DML input (no staging Map, no CPU memcpy, no CPU preprocess, no upload); staging = CopySubresourceRegion -> Map -> CPU memcpy (fallback); gdi = PrintWindow/BitBlt.\n", file);
     std::fputs("# cap_acquire_avg (per produced frame, 1s window) = cap_frame_wait_avg + cap_gpu_copy_avg + cap_map_wait_avg + cap_memcpy_avg + cap_gpu_pre_avg; capture thread runs concurrently and is NOT part of the additive aim stages. cap_frame_wait includes no-frame retry gaps; gpu_copy/map_wait/memcpy are 0 on the zero-copy path; gpu_pre = D3D11 compute submit + completion wait.\n", file);
-    std::fputs("# cap_path = zero-copy|staging|gdi | cap_dropped = mailbox frames overwritten before consumption | cap_produced = cumulative frames produced | cap_attempts/cap_timeouts/cap_cursor = AcquireNextFrame calls / no-frame timeouts / cursor-only updates in this window.\n", file);
+    std::fputs("# cap_path = zero-copy|staging|gdi | cap_dropped = mailbox frames overwritten before consumption | cap_produced = cumulative frames produced | cap_reused = reused-frame deliveries in this window (same frame processed again because no new frame was ready; NOT counted in produced/dropped) | cap_reuse_age_avg = mean age (ms, since capture) of reused frames in this window | cap_attempts/cap_timeouts/cap_cursor = AcquireNextFrame calls / no-frame timeouts / cursor-only updates in this window.\n", file);
     std::fputs("# target_fps = configured inference-loop cap; pace = sleep added to fill the 1000/target_fps budget (not added when already over budget) | infer_input = gpu-shared|cpu. # capture_env lines carry display refresh, adapters, client/window state, timeout, GPU pool state.\n", file);
     std::fputs("# preprocess = letterbox + bilinear scale + normalize (0 on the zero-copy path: done by the capture thread's GPU compute) | run = Ort::Session::Run | decode = output decode | post = confidence filter + class-aware NMS + class stats + model->screen mapping | aim = class-priority filter + Aim::update + trigger poll + mouse output | pace = target-fps limiter wait | other = loop/status overhead\n", file);
-    std::fputs("# fields: time frames elapsed_seconds fps fps_3s | provider fallback model dml_device build | output nms region client | target_fps infer_input | cap_path cap_acquire_avg cap_dropped cap_produced cap_frame_wait_avg cap_gpu_copy_avg cap_map_wait_avg cap_memcpy_avg cap_gpu_pre_avg cap_attempts cap_timeouts cap_cursor gpu_note | <stage>_avg <stage>_max ... | det_avg det_max cand_avg target_frames last_classes\n", file);
+    std::fputs("# fields: time frames elapsed_seconds fps fps_3s | provider fallback model dml_device build | output nms region client | target_fps infer_input | cap_path cap_acquire_avg cap_dropped cap_produced cap_reused cap_reuse_age_avg cap_frame_wait_avg cap_gpu_copy_avg cap_map_wait_avg cap_memcpy_avg cap_gpu_pre_avg cap_attempts cap_timeouts cap_cursor gpu_note | <stage>_avg <stage>_max ... | det_avg det_max cand_avg target_frames last_classes\n", file);
     std::fflush(file);
     return file;
 }
@@ -273,6 +276,55 @@ struct StableFps {
         for (int i = 0; i < count; ++i) sum += hist[i];
         return count > 0 ? sum / static_cast<double>(count) : 0.0;
     }
+};
+
+// 推理目标帧率限速等待器（与 gui.cpp 的 FramePacer 同思路）：复用旧帧后 aim 线程不再被抓屏供给拖慢，
+// pace 成为实际限速点；普通 Sleep(1ms) 受系统计时器粒度（可粗到 15.6ms）影响会把目标 240fps 拖到 ~60fps。
+// 这里优先用高分辨率可等待定时器睡掉大部分剩余时间（提前约 0.4ms 唤醒），最后 <1ms 自旋对齐；
+// 系统不支持高分辨率定时器时退回 Sleep。不修改全局计时器精度；等待期间可响应 stop。
+class PaceTimer {
+public:
+    PaceTimer() {
+        timer_ = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                        TIMER_ALL_ACCESS);
+        if (timer_ == nullptr) timer_ = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+    }
+    ~PaceTimer() {
+        if (timer_ != nullptr) CloseHandle(timer_);
+    }
+    PaceTimer(const PaceTimer&) = delete;
+    PaceTimer& operator=(const PaceTimer&) = delete;
+
+    // 等到 deadline（或收到 stop）；已过截止点立即返回（超预算的帧不补睡、不追帧）。
+    void wait_until(Clock::time_point deadline, const std::atomic<bool>& stop) {
+        for (;;) {
+            if (stop.load(std::memory_order_acquire)) return;
+            const Clock::time_point now = Clock::now();
+            if (now >= deadline) return;
+            const double remain_ms =
+                std::chrono::duration<double, std::milli>(deadline - now).count();
+            if (remain_ms > 1.0) {
+                if (timer_ != nullptr) {
+                    // 负值 = 相对到期时间（100ns 单位）；提前约 0.4ms 唤醒，余量由下方自旋补齐。
+                    LONGLONG due_100ns = static_cast<LONGLONG>((remain_ms - 0.4) * 10000.0);
+                    if (due_100ns < 1) due_100ns = 1;
+                    LARGE_INTEGER due{};
+                    due.QuadPart = -due_100ns;
+                    if (SetWaitableTimer(timer_, &due, 0, nullptr, nullptr, FALSE)) {
+                        // 4ms 分段等待，便于及时响应 stop；未到期则下一轮按剩余时间重设。
+                        WaitForSingleObject(timer_, 4);
+                        continue;
+                    }
+                }
+                Sleep(static_cast<DWORD>(remain_ms - 1.0));  // 兜底：无高分辨率定时器时精度受系统粒度限制
+            } else {
+                YieldProcessor();  // 最后 1ms 自旋对齐
+            }
+        }
+    }
+
+private:
+    HANDLE timer_ = nullptr;
 };
 
 // ------------------------------------------------------------------ 检测诊断转储（默认关闭）
@@ -813,6 +865,7 @@ struct Engine::Impl {
         // AI 管线分段计时：日志句柄常驻，窗口 ~1s 聚合；pending_wait_ms 记录两次成功处理帧之间的等待
         // （抓帧失败轮询、循环尾部休眠、推理失败重试），并入下一帧的 interval。
         FILE* ai_log = open_ai_timing_log();
+        PaceTimer pace_timer;
         AiTimingWindow ai_win;
         ai_win.start = Clock::now();
         StableFps ai_stable;
@@ -820,6 +873,8 @@ struct Engine::Impl {
         double ai_avg[kAiStageCount] = {};
         struct CapWindow {
             unsigned long long produced = 0;
+            unsigned long long reused = 0;
+            double reuse_age_avg = 0.0;
             unsigned long long attempts = 0;
             unsigned long long timeouts = 0;
             unsigned long long cursor_only = 0;
@@ -842,6 +897,11 @@ struct Engine::Impl {
             w.timeouts = cs.timeouts >= prev_cap.timeouts ? cs.timeouts - prev_cap.timeouts : 0;
             w.cursor_only =
                 cs.cursor_only >= prev_cap.cursor_only ? cs.cursor_only - prev_cap.cursor_only : 0;
+            w.reused = cs.reused >= prev_cap.reused ? cs.reused - prev_cap.reused : 0;
+            if (w.reused > 0) {
+                const double age_sum = cs.sum_reuse_age_ms - prev_cap.sum_reuse_age_ms;
+                w.reuse_age_avg = age_sum > 0.0 ? age_sum / static_cast<double>(w.reused) : 0.0;
+            }
             if (dp > 0) {
                 const double d = static_cast<double>(dp);
                 w.acquire = (cs.sum_acquire_ms - prev_cap.sum_acquire_ms) / d;
@@ -878,6 +938,7 @@ struct Engine::Impl {
                              "output=%s nms=%s region=%dx%d@%d,%d client=%dx%d | "
                              "target_fps=%d infer_input=%s | "
                              "cap_path=%s cap_acquire_avg=%.3f cap_dropped=%llu cap_produced=%llu | "
+                             "cap_reused=%llu cap_reuse_age_avg=%.3f | "
                              "cap_frame_wait_avg=%.3f cap_gpu_copy_avg=%.3f cap_map_wait_avg=%.3f "
                              "cap_memcpy_avg=%.3f cap_gpu_pre_avg=%.3f | "
                              "cap_attempts=%llu cap_timeouts=%llu cap_cursor=%llu | gpu_note=%s",
@@ -889,7 +950,8 @@ struct Engine::Impl {
                              cs.origin_x, cs.origin_y, cs.client_width, cs.client_height,
                              cur->target_fps, gpu_input_mode.c_str(),
                              cs.path.empty() ? "-" : cs.path.c_str(), cw.acquire, cs.dropped,
-                             cs.produced, cw.frame_wait, cw.gpu_copy, cw.map_wait, cw.memcpy,
+                             cs.produced, cw.reused, cw.reuse_age_avg,
+                             cw.frame_wait, cw.gpu_copy, cw.map_wait, cw.memcpy,
                              cw.gpu_pre, cw.attempts, cw.timeouts, cw.cursor_only,
                              gpu_note.empty() ? "-" : ai_one_line(gpu_note).c_str());
         };
@@ -932,6 +994,8 @@ struct Engine::Impl {
                 s.ai_pace_ms = ai_avg[kAiPace];
                 s.ai_other_ms = ai_avg[kAiOther];
                 s.ai_capture_dropped = cs.dropped;
+                s.ai_cap_reused = cw.reused;
+                s.ai_cap_reuse_age_ms = cw.reuse_age_avg;
                 s.ai_capture_env = cs.env;
                 s.ai_gpu_note = gpu_note;
             });
@@ -1180,9 +1244,11 @@ struct Engine::Impl {
                 }
             }
 
-            // ---------- 2) 等抓屏线程供给最新帧（CaptureFeed；抓帧/回读与推理并行） ----------
+            // ---------- 2) 取帧（CaptureFeed；抓帧/回读与推理并行；无新帧时复用上一帧） ----------
             // 零拷贝已启用时取 GPU 槽位（元数据 + 共享缓冲索引），否则取 CPU 帧。
-            // 每 100ms 超时醒来一次：无窗口/抓屏失败/最小化时仍能刷新状态页并及时响应 stop。
+            // 有新帧取新帧；没有新 Ready 帧时 CaptureFeed 立即返回上次消费的帧（GPU 槽位保持 InUse /
+            // CPU out 保持不变），推理不再被新帧供给卡住。每 100ms 超时仅在“尚无任何可复用帧”或
+            // 窗口消失后触发：仍能刷新状态页并及时响应 stop。
             const Clock::time_point consume_start = Clock::now();
             apex::GpuFrame gframe;
             bool used_gpu = false;
@@ -1246,8 +1312,8 @@ struct Engine::Impl {
             bool predict_ok = false;
             if (used_gpu) {
                 predict_ok = detector.predict_gpu(gframe.slot, raw, predict_err, &predict_times);
-                // Run 同步返回（输出已回读 CPU），槽位可立即归还抓屏线程复用。
-                feed.release_gpu(gframe.slot, gframe.generation);
+                // 不再每帧 release：CaptureFeed 以 InUse 持有该槽位供无新帧时复用；下一次 consume_gpu
+                // 取到新帧时自动归还旧槽位，切换路径/停止/池重建时释放。
                 if (!predict_ok && detector.provider() != "directml") {
                     // 运行期 DML 失败 → Detector 已重建 CPU 会话；关闭零拷贝，后续用 CPU 抓屏帧。
                     gpu_consumer_active = false;
@@ -1453,7 +1519,7 @@ struct Engine::Impl {
 
             // ---------- 9) 目标帧率限速 + AI 管线分段计时 ----------
             {
-                // 目标帧率：整帧预算 1000/target_fps（含等新帧与全部处理）；忙完未用完就等待补齐，
+                // 目标帧率：整帧预算 1000/target_fps（含取帧/复用旧帧与全部处理）；忙完未用完就等待补齐，
                 // 超预算不追帧。抓屏线程独立运行，不按刷新率设限，始终用最新帧覆盖邮箱旧帧。
                 const int target_fps =
                     std::clamp(c.target_fps, config::kTargetFpsMin, config::kTargetFpsMax);
@@ -1463,13 +1529,10 @@ struct Engine::Impl {
                 if (work_ms < budget_ms) {
                     const double remain_ms = budget_ms - work_ms;
                     const auto pace_start = Clock::now();
-                    for (;;) {
-                        if (stop.load(std::memory_order_acquire)) break;
-                        const double left_ms = remain_ms - ms_between(pace_start, Clock::now());
-                        if (left_ms <= 0.05) break;
-                        const auto chunk = std::clamp(static_cast<int>(std::ceil(left_ms)), 1, 5);
-                        std::this_thread::sleep_for(std::chrono::milliseconds(chunk));
-                    }
+                    const auto deadline =
+                        pace_start + std::chrono::duration_cast<Clock::duration>(
+                                         std::chrono::duration<double, std::milli>(remain_ms));
+                    pace_timer.wait_until(deadline, stop);
                     pace_ms = ms_between(pace_start, Clock::now());
                 }
                 const double frame_work_ms = ms_between(iter_start, Clock::now());

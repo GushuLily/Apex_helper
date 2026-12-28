@@ -1240,7 +1240,7 @@ bool draw_tab_status(OverlayApp& app, const engine::Status& st) {
     ImGui::SeparatorText("推理管线（AI 线程）");
     {
         if (st.ai_frames <= 0 && st.ai_fps <= 0.0) {
-            ImGui::TextDisabled("尚无推理数据（等待模型就绪 / Apex 窗口 / 新帧）");
+            ImGui::TextDisabled("尚无推理数据（等待模型就绪 / Apex 窗口 / 首帧）");
         } else {
             ImGui::Text("推理 FPS：目标 %d · 实际 %.1f（3 秒滑动 %.1f · 1 秒 %d 帧）· 整帧间隔 %.2f ms",
                         st.ai_target_fps, st.ai_fps, st.ai_fps_stable, st.ai_frames,
@@ -1255,7 +1255,7 @@ bool draw_tab_status(OverlayApp& app, const engine::Status& st) {
                 double ms;
             };
             const AiTimingRow rows[] = {
-                {"等待新帧（抓屏节拍）", st.ai_wait_ms},
+                {"等待新帧（无新帧时复用旧帧）", st.ai_wait_ms},
                 {"预处理 letterbox+缩放", st.ai_preprocess_ms},
                 {"推理 Run", st.ai_run_ms},
                 {"输出解码", st.ai_decode_ms},
@@ -1288,7 +1288,7 @@ bool draw_tab_status(OverlayApp& app, const engine::Status& st) {
         ImGui::TextDisabled("单位 ms；最近完整 ~1 秒窗口平均。上表为 aim 线程主动阶段（含目标帧率限速），合计≈整帧间隔。");
         ImGui::TextDisabled("日志：_scratch/ai_timing.log（每行含各阶段 avg/max、抓屏分段与目标/实际 FPS）。");
 
-        // ---- 抓屏分段（独立线程）：固定 6 行，零拷贝路径的 gpu_copy/map_wait/memcpy 恒为 0 ----
+        // ---- 抓屏分段（独立线程）：固定 6 行 + 固定 1 行复用统计；零拷贝路径的 gpu_copy/map_wait/memcpy 恒为 0 ----
         ImGui::Spacing();
         ImGui::SeparatorText("抓屏分段（抓屏线程，与推理并行）");
         {
@@ -1299,6 +1299,8 @@ bool draw_tab_status(OverlayApp& app, const engine::Status& st) {
                 ImGui::SameLine();
                 ImGui::TextColored(kTextAccent, " · 零拷贝（无 staging/CPU 拷贝）");
             }
+            ImGui::Text("复用旧帧：%llu 次/窗口 · 平均帧龄 %.1f ms（无新帧时沿用上一帧，不等待）",
+                        st.ai_cap_reused, st.ai_cap_reuse_age_ms);
             struct CapTimingRow {
                 const char* label;
                 double ms;

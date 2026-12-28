@@ -45,6 +45,10 @@ struct CaptureFeedState {
     // 累计值：引擎按 ~1s 窗口取差，得到日志里的 1s 平均/次数。
     unsigned long long produced = 0;
     unsigned long long dropped = 0;
+    // ---- 无新帧复用旧帧（复用帧不计入 produced/dropped，单独统计） ----
+    unsigned long long reused = 0;      // 累计复用旧帧次数（无新帧时返回上一帧）
+    double sum_reuse_age_ms = 0.0;      // 累计复用帧龄（ms，自该帧被抓屏线程产出起算；窗口平均用）
+    double reuse_age_ms = 0.0;          // 最近一次复用帧的帧龄（ms）
     unsigned long long attempts = 0;     // AcquireNextFrame 调用次数
     unsigned long long timeouts = 0;     // 超时无新帧次数
     unsigned long long cursor_only = 0;  // 仅光标更新次数
@@ -76,11 +80,16 @@ public:
     void set_fov_radius(float fov_radius_px) noexcept;
     float fov_radius_px() const noexcept;
 
-    // 取最新 CPU 帧（Consumer；staging/PrintWindow 路径）：最多等 timeout_ms。
-    //   Frame   : out 已被换成最新帧（旧 out 缓冲回到邮箱复用）
-    //   Timeout : 超时仍无新帧（无人窗口/最小化/抓屏失败等，状态见 state()）
+    // 取最新 CPU 帧（Consumer；staging/PrintWindow 路径）：
+    //   Frame   : 有新帧时 out 被换成最新帧（旧 out 缓冲回到邮箱复用）；无新帧时直接复用上一帧
+    //             —— 立即返回 Frame（不等待 timeout_ms），out 保持不变，*reused=true、*frame_age_ms=帧龄。
+    //   Timeout : 尚无任何可复用帧且超时仍无新帧（无人窗口/最小化/抓屏失败等，状态见 state()）
     //   Stopped : 已停止
-    Consume consume(Frame& out, unsigned timeout_ms);
+    // 复用约定：调用方须用同一个 out 对象持续消费（首次成功后 out 中始终是最近一帧）；复用帧不改变
+    // produced/dropped，只在 state().reused / sum_reuse_age_ms 累计。enable_gpu_output 切换或 stop()
+    // 会清除 CPU 复用帧。
+    Consume consume(Frame& out, unsigned timeout_ms, bool* reused = nullptr,
+                    double* frame_age_ms = nullptr);
 
     // ---- 零拷贝 GPU 输入（线程安全；由 aim 线程编排） ----
     // 期望的模型输入规格（model_size² 的 float32 NCHW；input_255 控制归一化）。
@@ -93,12 +102,26 @@ public:
     // 当前 GPU 预处理池（ready=true 时 handles 有效；generation 变化需重新绑定）。
     GpuInputPool gpu_output() const;
 
-    // 取最新 GPU 帧槽位：标记为 InUse 并返回元数据；release_gpu 归还。
-    Consume consume_gpu(GpuFrame& out, unsigned timeout_ms);
-    // 归还槽位（generation 不匹配的旧槽位忽略）。
+    // 取最新 GPU 帧槽位：
+    //   - 有新 Ready 帧：标记为 InUse 并返回元数据（复用中的旧槽位同时归还 Free），reused=false；
+    //   - 无新帧但已持有上次消费的槽位：立即返回同一槽位（保持 InUse），reused=true、*frame_age_ms=帧龄；
+    //     槽位在复用/推理期间保持 InUse，抓屏线程只会写 Free/Ready 槽，不会破坏正在复用/推理的帧；
+    //   - 无新帧且尚未持有槽位：等 timeout_ms 后 Timeout。
+    // 调用方无需每帧 release_gpu：下一次 consume_gpu 取到新帧时会自动归还旧槽位；切换路径
+    // （enable_gpu_output(false)）、池 generation 变化、stop() 也会释放。显式 release_gpu 会清除复用。
+    Consume consume_gpu(GpuFrame& out, unsigned timeout_ms, bool* reused = nullptr,
+                        double* frame_age_ms = nullptr);
+    // 归还槽位（generation 不匹配的旧槽位忽略）；归还当前复用槽位会同时清除复用状态。
     void release_gpu(int slot, std::uint64_t generation);
 
     CaptureFeedState state() const;
+
+    // ---- 单测/诊断注入（不启动抓屏线程时手动发布帧；正式运行请勿调用） ----
+    // 模拟抓屏线程发布一帧 GPU 元数据：按真实 pick 规则选 Free/Ready 槽（绝不覆盖 InUse），
+    // 返回槽位索引；无可用槽返回 -1。用于确定性测试无新帧复用/并发覆盖语义。
+    int inject_gpu_frame(const GpuFrame& frame);
+    // 模拟抓屏线程发布一帧 CPU 像素（等价于抓屏线程拿到一帧：覆盖 latest 邮箱并计 produced/dropped）。
+    void inject_cpu_frame(Frame frame);
 
 private:
     struct Impl;

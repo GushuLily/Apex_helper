@@ -64,10 +64,10 @@ struct Status {
     // 推理管线分段（最近一个完整 ~1 秒窗口的平均值，单位 ms；ai_fps = 窗口内实际处理帧率）。
     // 各阶段含义见 engine.cpp 的 AiStage；interval 为相邻已处理帧的完整间隔（含等待）。
     // 抓屏在 CaptureFeed 后台线程进行：ai_acquire_ms 是该线程 acquire 的并发参考（不计入
-    // ai_wait_ms/其他阶段）；ai_wait_ms 是 aim 线程等待新帧的时间（含抓屏节拍）。
-    double ai_fps = 0.0;
+    // ai_wait_ms/其他阶段）；ai_wait_ms 是 aim 线程等待新帧的时间（无新帧时复用旧帧，通常≈0）。
+    double ai_fps = 0.0;              // 窗口内实际 aim 迭代速率（含无新帧复用旧帧的推理；复用时不再等帧）
     double ai_fps_stable = 0.0;      // 最近 3 个 1 秒窗口的滑动平均 FPS（展示更稳）
-    int ai_frames = 0;               // 窗口内成功完成推理的帧数
+    int ai_frames = 0;               // 窗口内成功完成的推理次数（含复用旧帧）
     int ai_model_size = 0;           // 模型输入边长
     double ai_interval_ms = 0.0;     // 整帧间隔（含等待）
     double ai_acquire_ms = 0.0;      // 抓屏线程 acquire EMA（含等新帧+回读；与推理并行，非相加阶段）
@@ -76,10 +76,12 @@ struct Status {
     double ai_decode_ms = 0.0;       // 输出张量解码
     double ai_post_ms = 0.0;         // 置信度过滤 + 同类去重 + 类别统计 + 区域坐标→客户区屏幕坐标
     double ai_aim_ms = 0.0;          // 类别优先级过滤 + Aim::update + 触发键轮询 + 鼠标位移输出
-    double ai_wait_ms = 0.0;         // aim 线程阻塞等待新帧（含抓屏节拍/超时）
+    double ai_wait_ms = 0.0;         // aim 线程等待新帧（仅在无可复用旧帧时阻塞；复用旧帧时≈0）
     double ai_pace_ms = 0.0;         // 推理目标帧率限速等待（预算 1000/target_fps，忙完补齐）
     double ai_other_ms = 0.0;        // 其余循环/状态发布开销（interval - 其余阶段）
     unsigned long long ai_capture_dropped = 0;  // capture 线程因消费者来不及时覆盖丢弃的旧帧总数
+    unsigned long long ai_cap_reused = 0;       // 最近 ~1 秒窗口内“无新帧、复用上一帧”的次数
+    double ai_cap_reuse_age_ms = 0.0;           // 窗口内复用帧的平均帧龄（ms，自抓屏产出起算）
     // 抓屏线程分段（最近 ~1 秒窗口平均，ms；与推理并行，不计入上面的相加阶段）：
     double ai_cap_frame_wait_ms = 0.0;      // AcquireNextFrame 等新帧（含无新帧重试）
     double ai_cap_gpu_copy_ms = 0.0;        // CopySubresourceRegion 提交（staging 路径）
