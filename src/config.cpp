@@ -187,7 +187,10 @@ bool load_config(const std::string& path, AppConfig& out, std::string& err) {
             try {
                 const double v = it_roi->get<double>();
                 if (std::isfinite(v)) {
-                    c.roi_side_px = static_cast<int>(std::lround(v));
+                    // 先夹到合法区间再取整，避免极端大数/小数在 lround 时溢出。
+                    c.roi_side_px = static_cast<int>(std::lround(std::clamp(
+                        v, static_cast<double>(apex::kRoiSideMinPx),
+                        static_cast<double>(apex::kRoiSideMaxPx))));
                     have_roi = true;
                 }
             } catch (...) {

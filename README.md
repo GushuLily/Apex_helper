@@ -25,7 +25,7 @@ C++20 · Win32 / D3D11 / D3D12 · DirectML · ONNX Runtime · YOLO26m · Dear Im
 - **可调帧预算**：`target_fps` 范围 30–500（默认 240），每轮预算 `1000 / target_fps` ms；高分辨率可等待定时器负责补齐，超出预算不追帧。
 - **多类别检测与稳定选靶**：解析 ONNX 元数据类别表（敌人 / 队友 / 倒地 / 装置）；按 敌人 → 倒地 的类别优先级选靶；端到端输出只做 IoU ≥ 0.65 的同类重复框清理；候选目标带时间滞回。
 - **比例控制瞄准 + 输入时序编排**：只有 4 个行为参数，步长按剩余误差收敛、0.75 px 死区、永不越过目标；物理键经 kmBoxNet 转为硬件 HID 注入，支持方向过渡、移动脉冲（Lurch）与高频跳跃节拍（Turbo Jump）；SendInput 备用。
-- **可观测与可交付**：`ai_timing.log` v4 分段日志与状态页（含 DPI awareness / dpi_scale / 客户区诊断）；逐像素 Alpha 的 ImGui 叠加层（UI 渲染上限 60 FPS，按当前显示器工作区 clamp/等比收缩，处理 WM_DPICHANGED）；exe 清单合并 `requireAdministrator` UAC 与 PerMonitorV2 DPI 感知；`make_dist.ps1` 生成自包含分发包并自检依赖；Release **87 / 87** 用例、**29,497** 断言通过。
+- **可观测与可交付**：`ai_timing.log` v4 分段日志与状态页（含 DPI awareness / dpi_scale / 客户区诊断）；逐像素 Alpha 的 ImGui 叠加层（UI 渲染上限 60 FPS，按当前显示器工作区 clamp/等比收缩，处理 WM_DPICHANGED）；exe 清单合并 `requireAdministrator` UAC 与 PerMonitorV2 DPI 感知；`make_dist.ps1` 生成自包含分发包并自检依赖；Release **87 / 87** 用例、**29,505** 断言通过。
 
 ## 架构：采集与推理解耦，稳态 4.18 ms 一轮
 
@@ -199,7 +199,7 @@ powershell -ExecutionPolicy Bypass -File scripts\make_dist.ps1    # 生成 dist/
 
 ## 测试
 
-Release x64：**87 / 87** 用例、**29,497** 断言全部通过（doctest 2.4.11；含真实 26m-416 模型的推理契约用例）。覆盖瞄准比例控制 / 滞回 / 有效吸附半径 / 类别优先级、抓屏 ROI 单参数语义与预处理、派生半径公式与旧 FOV 迁移、工作区窗口 clamp、无新帧复用（槽位不被覆盖、路径切换清理）、配置默认值 / 夹紧 / JSON 往返、推理输出布局与 NMS、VK → HID 映射与后端映射，以及方向过渡、Lurch、Turbo Jump 的时序。
+Release x64：**87 / 87** 用例、**29,505** 断言全部通过（doctest 2.4.11；含真实 26m-416 模型的推理契约用例）。覆盖瞄准比例控制 / 滞回 / 有效吸附半径 / 类别优先级、抓屏 ROI 单参数语义与预处理、派生半径公式与旧 FOV 迁移、工作区窗口 clamp、无新帧复用（槽位不被覆盖、路径切换清理）、配置默认值 / 夹紧 / JSON 往返、推理输出布局与 NMS、VK → HID 映射与后端映射，以及方向过渡、Lurch、Turbo Jump 的时序。
 
 ```powershell
 build-release\bin\apex_tests.exe

@@ -548,6 +548,15 @@ TEST_CASE("config: 旧 fov_radius_px 迁移到 roi_side_px（检测区域不变�
     config::AppConfig rounded;
     REQUIRE(config::load_config(tf.str(), rounded, err));
     CHECK(rounded.roi_side_px == 417);
+    // 极端大数/负数在取整前先夹紧，不溢出。
+    tf.write(R"({"roi_side_px": 1e300})");
+    config::AppConfig huge;
+    REQUIRE(config::load_config(tf.str(), huge, err));
+    CHECK(huge.roi_side_px == 1152);
+    tf.write(R"({"roi_side_px": -1e300})");
+    config::AppConfig tiny;
+    REQUIRE(config::load_config(tf.str(), tiny, err));
+    CHECK(tiny.roi_side_px == 100);
 }
 
 TEST_CASE("config: 保存到不存在的目录 -> false 且带错误信息") {
