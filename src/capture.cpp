@@ -201,9 +201,9 @@ bool all_zero(const std::uint8_t* data, std::size_t bytes) noexcept {
     return true;
 }
 
-float sanitize_fov(float fov) noexcept {
-    if (!std::isfinite(fov) || fov <= 0.0f) return 200.0f;
-    return std::clamp(fov, static_cast<float>(kAimFovMinPx), static_cast<float>(kAimFovMaxPx));
+int sanitize_roi_side(int roi_side_px) noexcept {
+    if (roi_side_px <= 0) return kRoiSideDefaultPx;
+    return std::clamp(roi_side_px, kRoiSideMinPx, kRoiSideMaxPx);
 }
 
 // PrintWindow/BitBlt 回退使用的客户区大小、32 位、top-down DIB。
@@ -339,25 +339,20 @@ bool crop_bgra(const std::uint8_t* src,
     return true;
 }
 
-int detect_region_side_for_fov(float fov_radius_px) noexcept {
-    const float fov = sanitize_fov(fov_radius_px);
-    const int radius = static_cast<int>(std::ceil(static_cast<double>(fov)));
-    int side = 2 * radius + 2 * kDetectRegionMarginPx;
-    const int align = kDetectRegionAlignPx;
-    side = ((side + align - 1) / align) * align;
-    return std::clamp(side, kDetectRegionMinSidePx, kDetectRegionMaxSidePx);
+int detect_region_side_for_roi(int roi_side_px) noexcept {
+    return sanitize_roi_side(roi_side_px);
 }
 
-CenterCrop center_region_for_fov(int client_width, int client_height,
-                                 float fov_radius_px) noexcept {
+CenterCrop center_region_for_roi(int client_width, int client_height,
+                                 int roi_side_px) noexcept {
     CenterCrop crop{};
     if (client_width <= 0 || client_height <= 0) return crop;
-    int side = detect_region_side_for_fov(fov_radius_px);
+    int side = detect_region_side_for_roi(roi_side_px);
     const int client_min = std::min(client_width, client_height);
     if (side > client_min) {
-        // 客户区小于理想区域（极小的窗口化尺寸）：收缩到客户区短边并保持偶数边长，
-        // 使区域仍居中（此时 FOV 覆盖范围会受客户区大小限制）。
-        side = std::max(2, client_min & ~1);
+        // 客户区小于配置 ROI（极小的窗口化尺寸）：收缩到客户区短边（不强制偶数/32 对齐），
+        // 区域仍居中；engine 会按实际 ROI 重新派生有效吸附半径。
+        side = std::max(1, client_min);
     }
     if (side <= 0 || side > client_width || side > client_height) return crop;
     crop.left = (client_width - side) / 2;
@@ -394,7 +389,7 @@ struct Capture::Impl {
     CaptureRect output_rect_;  // 显示器在虚拟桌面中的矩形（屏幕坐标）
     int desktop_w_ = 0;
     int desktop_h_ = 0;
-    float fov_radius_px_ = 200.0f;
+    int roi_side_px_ = kRoiSideDefaultPx;
 
     // 环境诊断（init_dxgi 时记录）。
     UINT feature_level_ = 0;
@@ -789,7 +784,7 @@ bool Capture::Impl::make_region_plan(RegionPlan& plan) {
     if (!client_rect_on_screen(client)) return false;
     plan.client_w = client.width();
     plan.client_h = client.height();
-    const CenterCrop crop = center_region_for_fov(plan.client_w, plan.client_h, fov_radius_px_);
+    const CenterCrop crop = center_region_for_roi(plan.client_w, plan.client_h, roi_side_px_);
     if (!crop.valid()) return false;
     // 客户区左上角在桌面纹理中的坐标（可能为负/被裁）；用于把区域原点换算成客户区相对坐标。
     plan.client_left_in_tex = client.left - output_rect_.left;
@@ -825,7 +820,7 @@ bool Capture::Impl::acquire_dxgi(Frame& out) {
     const int w = plan.region.width();
     const int h = plan.region.height();
     HRESULT hr = S_OK;
-    // staging 按中心检测区域大小创建，区域尺寸变化（FOV 调整/客户区变化/窗口移动）时重建。
+    // staging 按中心检测区域大小创建，区域尺寸变化（ROI 调整/客户区变化/窗口移动）时重建。
     if (!staging_ || staging_w_ != w || staging_h_ != h) {
         staging_.Reset();
         staging_w_ = 0;
@@ -1303,7 +1298,7 @@ bool Capture::Impl::acquire_gdi_inner(Frame& out) {
 
     // 32 位 top-down DIB 的行跨度就是 w*4。回退路径需先抓完整客户区（PrintWindow 接口限制），
     // 再在 CPU 侧裁出与其他路径一致的中心检测区域。
-    const CenterCrop crop = center_region_for_fov(w, h, fov_radius_px_);
+    const CenterCrop crop = center_region_for_roi(w, h, roi_side_px_);
     if (!crop.valid()) return false;
     const CaptureRect crop_rect{crop.left, crop.top, crop.left + crop.width, crop.top + crop.height};
     if (!crop_bgra(dib.bits(), w, h, w * 4, crop_rect, out)) return false;
@@ -1372,7 +1367,7 @@ std::string Capture::Impl::environment_text() const {
                                           : "窗口化";
         s += fmt(" window=%s", wstate);
         if (mode == Mode::DesktopDuplication && desktop_w_ > 0) {
-            const CenterCrop crop = center_region_for_fov(client.width(), client.height(), fov_radius_px_);
+            const CenterCrop crop = center_region_for_roi(client.width(), client.height(), roi_side_px_);
             if (crop.valid()) {
                 const CaptureRect region_screen{client.left + crop.left, client.top + crop.top,
                                                 client.left + crop.left + crop.width,
@@ -1552,12 +1547,12 @@ HWND Capture::window() const noexcept {
     return impl_ ? impl_->hwnd : nullptr;
 }
 
-void Capture::set_fov_radius(float fov_radius_px) noexcept {
-    if (impl_) impl_->fov_radius_px_ = sanitize_fov(fov_radius_px);
+void Capture::set_roi_side_px(int roi_side_px) noexcept {
+    if (impl_) impl_->roi_side_px_ = sanitize_roi_side(roi_side_px);
 }
 
-float Capture::fov_radius_px() const noexcept {
-    return impl_ ? impl_->fov_radius_px_ : 200.0f;
+int Capture::roi_side_px() const noexcept {
+    return impl_ ? impl_->roi_side_px_ : kRoiSideDefaultPx;
 }
 
 const std::string& Capture::last_error() const noexcept {

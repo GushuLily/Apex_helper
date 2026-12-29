@@ -3,14 +3,21 @@
 //
 // JSON 持久化：exe 所在目录下的 config.json（UTF-8、无 BOM、2 空格缩进）。
 // JSON 键名与结构体字段名完全一致（snake_case），例如：
-//   { "model_path": "apex_v26m_416_fp16.onnx", "provider": "auto", "fov_radius_px": 200.0,
+//   { "model_path": "apex_v26m_416_fp16.onnx", "provider": "auto", "roi_side_px": 608,
 //     "aim_strength": 0.35, "smoothing": 0.35, "bone_preference": "head", ... }
 // 加载语义：
 //   - 文件不存在 / 不是合法 JSON / 根不是对象 -> 返回 false，out 重置为默认值，err 说明原因；
 //   - 合法对象 -> 返回 true，按字段合并（缺失/类型不符的字段保留默认值，未知字段忽略），
 //     最后统一 clamp；文件带 UTF-8 BOM 也能读取。
+//   - 旧配置迁移：没有 roi_side_px 但有旧的 fov_radius_px 时，按旧 ROI 公式
+//     align32(2*ceil(clamp(fov,40,480))+192) clamp 到 [100,1152] 迁移，使旧用户检测区域不变；
+//     两个键同时存在时以 roi_side_px 为准。
 // 保存语义：先对副本 clamp 再写盘，因此写出的值一定合法。
+//   写出 roi_side_px（新语义）并同时写出兼容镜像 fov_radius_px = clamp((roi_side-192)/2, 40, 480)，
+//   让旧版本程序按旧公式反算出的检测区域与新 ROI 一致（旧版本只有 288..1152 的 ROI 表达能力）。
 #include <string>
+
+#include "types.hpp"
 
 namespace config {
 
@@ -52,13 +59,16 @@ struct AppConfig {
     int target_fps = kTargetFpsDefault;
 
     // ---- 磁吸瞄准：只保留 4 个行为参数（屏幕像素空间，准星 = 屏幕中心；按住 trigger_vk 才生效） ----
-    // 内部固定常量（不再作为滑块）：磁性核心区=25% FOV、边缘衰减指数 1.5、单帧限速 40 px、
+    // 内部固定常量（不再作为滑块）：磁性核心区=25% 吸附半径、边缘衰减指数 1.5、单帧限速 40 px、
     // 收敛死区 0.75 px、NMS IoU 0.45、目标类别策略=敌人(0)优先→倒地(2)，忽略队友(1)/装置(3)。
-    // 与 message.txt 参考的对应：吸附强度≈SCALE、吸附范围≈生效/抓取范围、平滑≈EMA_ALPHA、
+    // 与 message.txt 参考的对应：吸附强度≈SCALE、ROI 边长≈抓取范围（吸附半径由其派生）、平滑≈EMA_ALPHA、
     // 瞄准位置≈POST_X/POST_Y（头部/胸部最佳点）；DAMP_F/RENDER/MAX 采用内部默认。
-    // ① 吸附范围 (px)：目标框中心超过该距离不选、不吸；同时决定准星区域检测的抓取区域大小
-    //    （区域边长 = 2×范围 + 192px 边距，32 对齐，clamp 288..1152；范围 40..480）。
-    double fov_radius_px = 200.0;
+    // ① 检测区域 ROI 边长 (px)：客户区中心的正方形区域，边长 = 本值（100 就是 100×100；允许非 32 对齐）。
+    //    范围 100..1152；客户区短边更小时实际 ROI 收缩到短边。吸附半径不再独立配置，由 ROI 派生：
+    //      margin = min(96, roi_side/6)
+    //      aim_radius = clamp(roi_side/2 - margin, min(40, roi_side/2), roi_side/2)
+    //    （实现见 types.hpp 的 roi_derived_aim_radius_px；engine 使用按实际 ROI 派生的有效半径）。
+    int roi_side_px = apex::kRoiSideDefaultPx;  // 608 = 旧默认 fov=200 对应的 ROI
     double aim_strength = 0.35;             // ② 吸附强度 0.05..1.0（UI 5..100%）：核心区每帧消除剩余误差的比例
     double smoothing = 0.35;                // ③ 平滑 EMA α 0.05..1.0（UI 5..95%）：越小越稳、越大越跟手
     int trigger_vk = 0x06;                  // 触发键 VK：按住才输出（不计数为瞄准行为参数）

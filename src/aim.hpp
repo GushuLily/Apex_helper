@@ -5,11 +5,13 @@
 //   - 输入 detections 必须是「屏幕像素坐标」（调用方完成模型输入像素 -> 屏幕像素映射）。
 //   - 准星位置由调用方传入（通常为屏幕中心）。
 //   - FOV 准入（选目标）按「目标框中心 (cx, cy) 到准星的欧氏距离」判断是否 <= fov_radius_px。
+//     注意：fov_radius_px 自 ROI 单参数改造起是由检测区域边长 roi_side_px 派生的「有效吸附半径」，
+//     不再独立配置；engine 按实际抓取 ROI 计算，保证半径 <= ROI 半宽。
 //   - 磁性吸力按「准星 -> 目标最佳瞄点（头/胸）的实际距离 d_aim」计算。
 //   - 瞄点在框内按骨骼优先估算（模型无关键点）：head = 框顶向下 15%，chest = 框顶向下 38%。
 //     瞄准位置（head/chest）是 4 个用户参数之一；单帧内不会自动切换部位。
 //
-// 磁吸模型（仅 4 个可调参数：fov_radius_px / aim_strength / smoothing / prefer_head）
+// 磁吸模型（4 个行为参数：roi_side_px（派生 fov_radius_px） / aim_strength / smoothing / prefer_head）
 //   先固定内部常量：core = 0.25（核心区占 FOV 比例）、gamma = 1.5、max_step = 40 px/帧、deadzone = 0.75 px。
 //   x = d_aim / fov_radius_px
 //   magnetic = 1                                            (x <= core，核心区：满磁力)
@@ -63,7 +65,7 @@ inline constexpr float kAimDeadzonePx = 0.75f;      // 收敛死区：进入后�
 
 // AppConfig 瞄准段的纯逻辑副本：只有 4 个行为参数。
 struct AimParams {
-    float fov_radius_px = 200.0f;   // ① 吸附范围（px）
+    float fov_radius_px = 208.0f;   // ① 有效吸附半径（px，由 ROI 边长派生；默认 ROI 608 -> 208）
     float aim_strength = 0.35f;     // ② 吸附强度 ∈ (0,1]：核心区每帧消除剩余误差的比例
     float smoothing = 0.35f;        // ③ 平滑 EMA α ∈ (0,1]：越小越稳、越大越跟手
     bool prefer_head = true;        // ④ 瞄准位置：true = 头部；false = 胸部

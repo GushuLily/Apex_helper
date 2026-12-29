@@ -1,5 +1,6 @@
 // apex_helper 入口：加载配置 -> 启动引擎 -> 运行 ImGui 叠加层 -> 停止引擎。
 #include "config.hpp"
+#include "dpi.hpp"
 #include "engine.hpp"
 #include "gui.hpp"
 
@@ -21,6 +22,11 @@ std::wstring utf8_to_wide(const std::string& text) {
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
+    // DPI 感知：清单已声明 PerMonitorV2；这里在创建任何线程/窗口前再做一次运行时兜底并检查返回值
+    // （清单已生效时调用可能返回 ERROR_ACCESS_DENIED，dpi 模块会识别为 already-per-monitor，
+    // 不当作失败）。必须在 engine.start()（会启动抓屏/推理线程）之前执行。
+    (void)dpi::ensure_per_monitor_v2();
+
     // 首次运行没有 config.json、或文件损坏：load_app_config 已把 cfg 重置为默认值，直接继续用默认值。
     config::AppConfig cfg;
     std::string load_err;

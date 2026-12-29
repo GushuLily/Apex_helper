@@ -11,7 +11,8 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 # ---- 全局编译选项（/utf-8 处理中文注释与字符串） ----
 add_compile_options(/utf-8 /W4 /EHsc)
-add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
+add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS
+    _WIN32_WINNT=0x0A00 WINVER=0x0A00)
 
 # ---- 第三方运行时依赖（_deps/，由 scripts/fetch_deps.ps1 生成） ----
 set(DEPS_DIR "${CMAKE_SOURCE_DIR}/_deps")
@@ -85,12 +86,14 @@ add_executable(apex_helper WIN32
     "${CMAKE_SOURCE_DIR}/src/main.cpp"
     "${CMAKE_SOURCE_DIR}/src/gui.cpp")
 target_link_libraries(apex_helper PRIVATE apex_core apex_imgui)
-# 身法键鼠注入需以管理员身份运行：主程序嵌入 requireAdministrator 清单，启动时由 UAC 提权
-# （Apex 以非 elevate 方式启动时，非管理员进程的输入/注入容易不被接收）。tests 不弹 UAC。
+# 主程序嵌入自定义清单 src/apex_helper.manifest：同时包含 requireAdministrator（身法键鼠注入需提权；
+# Apex 以非 elevate 方式启动时，非管理员进程的输入/注入容易不被接收）与 PerMonitorV2 DPI 感知
+# （避免 125%/150% 缩放下进程看到 1536x864 之类的逻辑客户区）。tests 不弹 UAC、不嵌清单。
 # 用户拒绝 UAC 时仍可手动右键 exe → 以管理员身份运行。
 target_link_options(apex_helper PRIVATE
     "/MANIFEST:EMBED"
-    "/MANIFESTUAC:level='requireAdministrator' uiAccess='false'")
+    "/MANIFESTUAC:level='requireAdministrator' uiAccess='false'"
+    "/MANIFESTINPUT:${CMAKE_SOURCE_DIR}/src/apex_helper.manifest")
 set_target_properties(apex_helper PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "$<1:${APEX_BIN_DIR}>")
 add_custom_command(TARGET apex_helper POST_BUILD

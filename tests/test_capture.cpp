@@ -8,6 +8,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <string_view>
 #include <utility>
@@ -143,65 +144,75 @@ TEST_CASE("capture: map_client_to_desktop 全屏/窗口化与中心检测区域"
     CHECK(windowed.width() == 800);
     CHECK(windowed.height() == 600);
 
-    // ---- 准星区域检测：区域边长只由 FOV 决定（覆盖 FOV + 两侧 96px 边距，32 对齐）----
-    using apex::center_region_for_fov;
-    using apex::detect_region_side_for_fov;
-    CHECK(detect_region_side_for_fov(40.0f) == 288);    // 2*40+192=272 -> 288
-    CHECK(detect_region_side_for_fov(100.0f) == 416);   // 392 -> 416
-    CHECK(detect_region_side_for_fov(170.0f) == 544);   // 532 -> 544
-    CHECK(detect_region_side_for_fov(200.0f) == 608);   // 592 -> 608
-    CHECK(detect_region_side_for_fov(480.0f) == 1152);  // 1152，正好覆盖最小客户区短边
-    CHECK(detect_region_side_for_fov(9999.0f) == 1152); // 超上限按 480
-    CHECK(detect_region_side_for_fov(-10.0f) == 608);   // 非法/非正按默认 FOV 200
-    CHECK(detect_region_side_for_fov(std::numeric_limits<float>::quiet_NaN()) == 608);
-    CHECK(detect_region_side_for_fov(std::numeric_limits<float>::infinity()) == 608);
+    // ---- 准星区域检测：ROI 边长严格等于参数值（100 就是 100×100；不再用 2×FOV+192 公式）----
+    using apex::center_region_for_roi;
+    using apex::detect_region_side_for_roi;
+    CHECK(detect_region_side_for_roi(100) == 100);
+    CHECK(detect_region_side_for_roi(101) == 101);    // 非 32 对齐原样保留
+    CHECK(detect_region_side_for_roi(416) == 416);
+    CHECK(detect_region_side_for_roi(608) == 608);
+    CHECK(detect_region_side_for_roi(1152) == 1152);
+    CHECK(detect_region_side_for_roi(9999) == 1152);  // 超过上限夹到 1152
+    CHECK(detect_region_side_for_roi(0) == 608);      // 非法/非正按默认 ROI
+    CHECK(detect_region_side_for_roi(-10) == 608);
 
-    // 2560x1440 + FOV 170 -> 区域 544x544，居中 (1008,448)，中心仍是客户区中心 (1280,720)。
+    // 2560x1440 + ROI=416 -> 区域 416x416，居中 (1072,512)，中心仍是客户区中心 (1280,720)。
     {
-        const apex::CenterCrop c = center_region_for_fov(2560, 1440, 170.0f);
+        const apex::CenterCrop c = center_region_for_roi(2560, 1440, 416);
         REQUIRE(c.valid());
-        CHECK(c.width == 544);
-        CHECK(c.height == 544);
-        CHECK(c.left == 1008);
-        CHECK(c.top == 448);
+        CHECK(c.width == 416);
+        CHECK(c.height == 416);
+        CHECK(c.left == 1072);
+        CHECK(c.top == 512);
         CHECK(c.left + c.width / 2 == 1280);
         CHECK(c.top + c.height / 2 == 720);
     }
-    // 2048x1152 + FOV 170 -> 同边长 544，原点随客户区变为 (752,304)，中心 (1024,576)。
+    // 1080p + ROI=100 -> 100x100，居中 (910,490)，中心仍是 (960,540)。
     {
-        const apex::CenterCrop c = center_region_for_fov(2048, 1152, 170.0f);
+        const apex::CenterCrop c = center_region_for_roi(1920, 1080, 100);
         REQUIRE(c.valid());
-        CHECK(c.width == 544);
-        CHECK(c.left == 752);
-        CHECK(c.top == 304);
+        CHECK(c.width == 100);
+        CHECK(c.height == 100);
+        CHECK(c.left == 910);
+        CHECK(c.top == 490);
+        CHECK(c.left + c.width / 2 == 960);
+        CHECK(c.top + c.height / 2 == 540);
+    }
+    // 2048x1152 + ROI=416 -> 同边长 416，原点随客户区变为 (816,368)，中心 (1024,576)。
+    {
+        const apex::CenterCrop c = center_region_for_roi(2048, 1152, 416);
+        REQUIRE(c.valid());
+        CHECK(c.width == 416);
+        CHECK(c.left == 816);
+        CHECK(c.top == 368);
         CHECK(c.left + c.width / 2 == 1024);
         CHECK(c.top + c.height / 2 == 576);
     }
-    // FOV 变化 -> 区域重建（边长/原点变化）。FOV=200 -> 608。
+    // ROI 变化 -> 区域重建（边长/原点变化）。ROI=608 即旧默认 FOV=200 的检测区域。
     {
-        const apex::CenterCrop c = center_region_for_fov(2560, 1440, 200.0f);
+        const apex::CenterCrop c = center_region_for_roi(2560, 1440, 608);
         CHECK(c.width == 608);
         CHECK(c.left == 976);
         CHECK(c.top == 416);
-        const apex::CenterCrop small = center_region_for_fov(2048, 1152, 200.0f);
+        const apex::CenterCrop small = center_region_for_roi(2048, 1152, 608);
         CHECK(small.width == 608);
         CHECK(small.left == 720);
         CHECK(small.top == 272);
     }
-    // FOV=480（上限）：2048x1152 下边长恰为 1152，占满客户区高度且水平居中。
+    // ROI=1152（上限）：2048x1152 下占满客户区高度且水平居中。
     {
-        const apex::CenterCrop c = center_region_for_fov(2048, 1152, 480.0f);
+        const apex::CenterCrop c = center_region_for_roi(2048, 1152, 1152);
         CHECK(c.width == 1152);
         CHECK(c.left == 448);
         CHECK(c.top == 0);
-        const apex::CenterCrop big = center_region_for_fov(2560, 1440, 480.0f);
+        const apex::CenterCrop big = center_region_for_roi(2560, 1440, 1152);
         CHECK(big.width == 1152);
         CHECK(big.left == 704);
         CHECK(big.top == 144);
     }
-    // 客户区小于理想区域（极小窗口化）：收缩到短边偶数像素，仍居中且不越界。
+    // 客户区小于 ROI（极小窗口化）：收缩到短边（不强制偶数/32 对齐），仍居中且不越界。
     {
-        const apex::CenterCrop c = center_region_for_fov(1280, 720, 480.0f);
+        const apex::CenterCrop c = center_region_for_roi(1280, 720, 1152);
         REQUIRE(c.valid());
         CHECK(c.width == 720);
         CHECK(c.height == 720);
@@ -211,51 +222,61 @@ TEST_CASE("capture: map_client_to_desktop 全屏/窗口化与中心检测区域"
         CHECK(c.top >= 0);
         CHECK(c.left + c.width <= 1280);
         CHECK(c.top + c.height <= 720);
-        const apex::CenterCrop odd = center_region_for_fov(200, 100, 200.0f);
+        const apex::CenterCrop odd = center_region_for_roi(200, 100, 608);
         CHECK(odd.width == 100);
         CHECK(odd.height == 100);
         CHECK(odd.left == 50);
         CHECK(odd.top == 0);
+        // 奇数客户区短边：允许奇数边长，中心偏差 <= 1px。
+        const apex::CenterCrop odd_client = center_region_for_roi(201, 101, 608);
+        REQUIRE(odd_client.valid());
+        CHECK(odd_client.width == 101);
+        CHECK(odd_client.height == 101);
+        CHECK(odd_client.left >= 0);
+        CHECK(odd_client.top >= 0);
+        CHECK(std::abs(odd_client.left + odd_client.width / 2 - 201 / 2) <= 1);
     }
-    // 非法客户区/NaN -> 无效区域。
-    CHECK_FALSE(center_region_for_fov(0, 1080, 200.0f).valid());
-    CHECK_FALSE(center_region_for_fov(1920, -1, 200.0f).valid());
-    // 支持的 16:9 客户区上 FOV 边缘目标一定在区域内（含中心点余量）；
-    // 2048x1152 / 2560x1440 下即使 FOV=480 也保留 >=96px 边距。
-    for (const auto& sz : {std::pair{2048, 1152}, std::pair{2560, 1440}, std::pair{1920, 1080}}) {
-        for (int fov_i = 40; fov_i <= 480; fov_i += 10) {
-            const float fov = static_cast<float>(fov_i);
-            const apex::CenterCrop c = center_region_for_fov(sz.first, sz.second, fov);
+    // 非法客户区 -> 无效区域。
+    CHECK_FALSE(center_region_for_roi(0, 1080, 608).valid());
+    CHECK_FALSE(center_region_for_roi(1920, -1, 608).valid());
+
+    // 全范围扫描：ROI 100..1152（含非 32 对齐）在常见 16:9 客户区与极小客户区下：
+    //   实际边长 = min(ROI, 客户区短边)；区域不越界；派生有效吸附半径 <= 实际 ROI 半宽。
+    for (const auto& sz : {std::pair{1920, 1080}, std::pair{2048, 1152}, std::pair{2560, 1440},
+                           std::pair{1280, 720}, std::pair{200, 100}}) {
+        for (int roi = 100; roi <= 1152; roi += 7) {
+            const apex::CenterCrop c = center_region_for_roi(sz.first, sz.second, roi);
             REQUIRE(c.valid());
-            const int cx = sz.first / 2;
-            const int cy = sz.second / 2;
-            const int need = static_cast<int>(std::ceil(fov));
-            CHECK(c.left <= cx - need);
-            CHECK(c.left + c.width >= cx + need);
-            CHECK(c.top <= cy - need);
-            CHECK(c.top + c.height >= cy + need);
+            const int expected = std::min(roi, std::min(sz.first, sz.second));
+            CHECK(c.width == expected);
+            CHECK(c.height == expected);
             CHECK(c.left >= 0);
             CHECK(c.top >= 0);
             CHECK(c.left + c.width <= sz.first);
             CHECK(c.top + c.height <= sz.second);
-            if (sz.first >= 2048) {
-                CHECK(c.width / 2 >= need + 96);  // 至少 96px 两侧余量
-            }
+            CHECK(std::abs((c.left + c.width / 2) - sz.first / 2) <= 1);
+            CHECK(std::abs((c.top + c.height / 2) - sz.second / 2) <= 1);
+            const double radius = apex::roi_derived_aim_radius_px(expected);
+            CHECK(radius <= static_cast<double>(expected) / 2.0);
+            CHECK(radius >= 0.0);
+            if (expected >= 100) CHECK(radius >= 40.0);
         }
     }
 
-    // CaptureFeed：FOV 参数传递（钳制到 [40,480]），供抓屏线程重建中心区域。
+    // CaptureFeed：ROI 参数传递（钳制到 [100,1152]），供抓屏线程重建中心区域。
     {
         apex::CaptureFeed feed;
-        CHECK(feed.fov_radius_px() == doctest::Approx(200.0f));
-        feed.set_fov_radius(170.0f);
-        CHECK(feed.fov_radius_px() == doctest::Approx(170.0f));
-        feed.set_fov_radius(9999.0f);
-        CHECK(feed.fov_radius_px() == doctest::Approx(480.0f));
-        feed.set_fov_radius(1.0f);
-        CHECK(feed.fov_radius_px() == doctest::Approx(40.0f));
-        feed.set_fov_radius(std::numeric_limits<float>::quiet_NaN());
-        CHECK(feed.fov_radius_px() == doctest::Approx(200.0f));
+        CHECK(feed.roi_side_px() == 608);
+        feed.set_roi_side_px(416);
+        CHECK(feed.roi_side_px() == 416);
+        feed.set_roi_side_px(9999);
+        CHECK(feed.roi_side_px() == 1152);
+        feed.set_roi_side_px(1);
+        CHECK(feed.roi_side_px() == 100);
+        feed.set_roi_side_px(0);
+        CHECK(feed.roi_side_px() == 608);
+        feed.set_roi_side_px(-5);
+        CHECK(feed.roi_side_px() == 608);
     }
 }
 

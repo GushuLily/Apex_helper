@@ -50,6 +50,8 @@ struct Status {
     int frame_origin_y = 0;
     int frame_client_width = 0;   // 完整客户区尺寸
     int frame_client_height = 0;
+    int roi_side_px = 0;          // 当前配置的检测区域边长（ROI，px）
+    int aim_radius_px = 0;        // 按实际抓取 ROI 派生的有效吸附半径（px；<= 实际 ROI/2）
     std::string capture_error;
     // 模型 / 推理
     bool model_ready = false;

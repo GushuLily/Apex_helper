@@ -10,20 +10,75 @@
 #include <map>
 #include <set>
 #include <vector>
+#include <algorithm>
+#include <cmath>
 
 namespace apex {
 
-// 准星区域检测（与 message.txt 参考一致）：检测只抓取客户区中心的正方形区域。
-//   区域边长 = 2×吸附范围(FOV 半径) + 两侧各 96px 边距，向上对齐到 32 的倍数，
-//   再夹到 [288, 1152] 与客户区短边以内；这样 FOV 边缘目标（含完整框体余量）一定落在区域内。
-//   FOV 参数范围 [40, 480] 与最大边长 1152 配套：在最小支持的 2048×1152 客户区下，
-//   FOV=480 时边长恰为 1152，仍保留 96px 边距。
-inline constexpr int kDetectRegionMarginPx = 96;   // FOV 外每侧额外边距（px）
-inline constexpr int kDetectRegionAlignPx = 32;    // 区域边长对齐粒度（YOLO stride 32）
-inline constexpr int kDetectRegionMinSidePx = 288; // 最小边长（FOV=40 时 2*40+192=272 -> 288）
-inline constexpr int kDetectRegionMaxSidePx = 1152; // 最大边长（FOV=480 时 2*480+192=1152）
+// 准星区域检测：检测只抓取客户区中心的正方形 ROI，边长直接等于用户参数 roi_side_px。
+//   - 参数范围 [100, 1152] px；100 就是 100×100（不强制 32 对齐；不取整到 2×FOV+192）。
+//   - 客户区短边更小时，实际 ROI 收缩到短边（center_region_for_roi），仍居中。
+//   - 吸附半径不再独立配置，而是由 ROI 边长派生：
+//       margin = min(96, roi_side / 6)
+//       aim_radius = clamp(roi_side / 2 - margin, min(40, roi_side / 2), roi_side / 2)
+//     即 ROI ≥ 576 时边距固定 96px（与旧公式一致的框体余量），小 ROI 时按 1/6 留边，
+//     并保证半径不超过 ROI 半宽；ROI=100 时 margin=16、aim_radius=40。
+//   - 选靶/磁吸一律使用「按实际抓取 ROI 边长派生的有效半径」（engine），因此半径永远 ≤ ROI 半宽。
+//
+// 旧版本参数 fov_radius_px（吸附范围）只在配置迁移时出现：迁移到新键的公式为
+//   roi_side = clamp(align32(2 * ceil(clamp(fov, 40, 480)) + 192), 100, 1152)
+// 即旧用户（如 fov=100）迁移后检测区域仍为 416×416；吸附半径改按上式从 416 派生（=139）。
+//
+// 100×100 的已知代价（用户明确要 100×100，故保留）：320 输入模型需 3.2× 上采样、416 模型需 4.16×，
+// 已远离训练尺度，检测置信度可能下降；且小 ROI 下目标框更靠近裁剪边界，边缘框容易被裁掉。
+inline constexpr int kRoiSideMinPx = 100;       // 最小检测区域边长（100×100 是用户明确需求）
+inline constexpr int kRoiSideMaxPx = 1152;      // 最大检测区域边长（配合 2048×1152 客户区）
+inline constexpr int kRoiSideDefaultPx = 608;   // 默认边长（旧默认 fov=200 -> align32(592)=608）
+inline constexpr int kRoiSideAlignPx = 32;      // 仅旧配置迁移公式使用的对齐粒度
+inline constexpr int kAimRadiusMarginMaxPx = 96;  // ROI 足够大时每侧保留的边距
+inline constexpr double kAimRadiusMinPx = 40.0;   // 派生吸附半径下限（ROI 很小时让位于 half）
+// 旧 FOV 参数的合法区间（仅迁移/兼容旧配置使用；新配置不再写入有效语义）。
 inline constexpr double kAimFovMinPx = 40.0;
 inline constexpr double kAimFovMaxPx = 480.0;
+inline constexpr double kLegacyFovDefaultPx = 200.0;
+
+// 旧 FOV 半径 -> 新 ROI 边长（与旧版本 detect_region_side_for_fov 完全一致，再夹到新范围）。
+// 非有限值按旧默认 200；其余按旧 clamp 规则夹到 [40,480] 后 ceil、align32、clamp。
+inline int legacy_fov_to_roi_side(double fov_radius_px) noexcept {
+    double fov = fov_radius_px;
+    if (!std::isfinite(fov)) fov = kLegacyFovDefaultPx;
+    fov = std::clamp(fov, kAimFovMinPx, kAimFovMaxPx);
+    const int radius = static_cast<int>(std::ceil(fov));
+    int side = 2 * radius + 2 * kAimRadiusMarginMaxPx;
+    side = ((side + kRoiSideAlignPx - 1) / kRoiSideAlignPx) * kRoiSideAlignPx;
+    return std::clamp(side, kRoiSideMinPx, kRoiSideMaxPx);
+}
+
+// 保存时写出的旧键兼容值：让旧版本按旧公式 align32(2*fov+192) 反算出的 ROI 与新 ROI 尽量一致。
+// 旧版本 fov 区间 40..480 只能表达 ROI 288..1152；更小 ROI 在旧版本中会退化成 288。
+inline double legacy_fov_from_roi_side(int roi_side_px) noexcept {
+    const double fov = (static_cast<double>(roi_side_px) - 2.0 * kAimRadiusMarginMaxPx) / 2.0;
+    return std::clamp(fov, kAimFovMinPx, kAimFovMaxPx);
+}
+
+// 每侧边距：大 ROI 固定 96px；小 ROI 取边长 1/6，避免半径被边距吃成负数。
+inline int roi_side_margin_px(int roi_side_px) noexcept {
+    if (roi_side_px <= 0) return 0;
+    return std::min(kAimRadiusMarginMaxPx, roi_side_px / 6);
+}
+
+// 由 ROI 边长派生的有效吸附半径（px，整数）。永远满足 0 <= radius <= roi_side/2。
+// 例：100 -> 40（margin 16）；416 -> 139（margin 69）；608 -> 208（margin 96）；1152 -> 480（margin 96）。
+inline double roi_derived_aim_radius_px(int roi_side_px) noexcept {
+    if (roi_side_px <= 0) return 0.0;
+    const int half = roi_side_px / 2;
+    if (half <= 0) return 0.0;
+    const int margin = roi_side_margin_px(roi_side_px);
+    const int lo = std::min(static_cast<int>(kAimRadiusMinPx), half);
+    int radius = half - margin;
+    radius = std::clamp(radius, lo, half);  // 小 ROI 时下限让位于 half，仍保证 <= 半宽
+    return static_cast<double>(radius);
+}
 
 // 检测框：坐标位于模型输入像素空间（letterbox 后的输入图，例如 640x640）。
 // cx/cy 是框中心，w/h 是框宽高，score 是置信度；数值均为模型输入像素。

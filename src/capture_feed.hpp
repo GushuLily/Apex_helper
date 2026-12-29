@@ -75,10 +75,10 @@ public:
     // 停止抓屏线程并释放抓屏资源（幂等；唤醒阻塞中的 consume/consume_gpu）。
     void stop();
 
-    // 吸附范围 FOV（px，clamp 到 [40,480]）：同时决定中心检测区域边长。
+    // 检测区域 ROI 边长（px，clamp 到 [100,1152]）：中心正方形区域边长 = 本值。
     // 线程安全，可在运行中随时更新；抓屏线程下一次 acquire 生效并在尺寸变化时重建。
-    void set_fov_radius(float fov_radius_px) noexcept;
-    float fov_radius_px() const noexcept;
+    void set_roi_side_px(int roi_side_px) noexcept;
+    int roi_side_px() const noexcept;
 
     // 取最新 CPU 帧（Consumer；staging/PrintWindow 路径）：
     //   Frame   : 有新帧时 out 被换成最新帧（旧 out 缓冲回到邮箱复用）；无新帧时直接复用上一帧

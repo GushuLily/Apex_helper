@@ -8,7 +8,7 @@ C++20 · Win32 / D3D11 / D3D12 · DirectML · ONNX Runtime · YOLO26m · Dear Im
   <img alt="Windows x64" src="https://img.shields.io/badge/Windows-x64-0078D4?logo=windows&logoColor=white">
   <img alt="DirectML" src="https://img.shields.io/badge/DirectML-1.15.4-0078D4">
   <img alt="ONNX Runtime" src="https://img.shields.io/badge/ONNX%20Runtime-1.24.4-005CED?logo=onnx&logoColor=white">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-82%2F82-brightgreen">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-87%2F87-brightgreen">
 </p>
 
 `apex_helper` 以 Apex Legends 画面为验证场景，把「DXGI 捕获 → D3D11 GPU 预处理 → 共享缓冲零拷贝 → DirectML 推理 → 多类别选靶 → 比例控制 → 硬件输入注入」做成一条可观测、可回退的毫秒级闭环。项目的重点是**超高速实时 YOLO 推理架构**：用分段计时与消融数据说明每一步优化的收益，并保留完整的回退路径。
@@ -21,11 +21,11 @@ C++20 · Win32 / D3D11 / D3D12 · DirectML · ONNX Runtime · YOLO26m · Dear Im
 
 - **单帧 4 ms 级的 YOLO26m-416 推理**：默认 FP16 模型（约 39 MiB）并保留 FP32 自动回退（约 78 MiB）；DirectML 会话启用 CPU-sync spinning 与高优先级队列。受控回放 6.29 → 3.08 ms（**2.04×**），实机对局 11.17 → 4.00 ms（**2.79×**）。
 - **零拷贝 GPU 输入**：DXGI 桌面纹理直接作 D3D11 compute 输入，完成中心 ROI 裁切、letterbox 与归一化后写入 3 槽共享结构化缓冲，再由同适配器 D3D12/DML1 直接绑定为模型输入；全程无 staging Map、CPU 拷贝、CPU 预处理与上传。不可用时自动回退 staging/CPU 路径。
-- **自适应 ROI 与旧帧复用**：检测区边长 = `2×FOV + 192`（32 对齐，288–1152 px）。随包 `FOV=100` → 416×416，仅占 2560×1440 整屏 **1/21** 像素（352×352 时约 1/30）。抓屏以 20 ms 为等待上限阻塞等新帧；无新帧时立即复用上一帧，不让推理循环空等。
+- **自适应 ROI 与旧帧复用**：检测区为居中正方形，边长直接等于参数 `roi_side_px`（100–1152 px，不强制 32 对齐；100 就是 100×100）。随包 `roi_side_px=416` → 416×416，仅占 2560×1440 整屏 **1/21** 像素。吸附半径由边长派生：`margin=min(96, roi/6)`，`aim_radius=clamp(roi/2−margin, 40, roi/2)`（416 → 139 px）。旧配置的 `fov_radius_px` 自动迁移（旧 100 → 416），检测区域不变。抓屏以 20 ms 为等待上限阻塞等新帧；无新帧时立即复用上一帧，不让推理循环空等。
 - **可调帧预算**：`target_fps` 范围 30–500（默认 240），每轮预算 `1000 / target_fps` ms；高分辨率可等待定时器负责补齐，超出预算不追帧。
 - **多类别检测与稳定选靶**：解析 ONNX 元数据类别表（敌人 / 队友 / 倒地 / 装置）；按 敌人 → 倒地 的类别优先级选靶；端到端输出只做 IoU ≥ 0.65 的同类重复框清理；候选目标带时间滞回。
 - **比例控制瞄准 + 输入时序编排**：只有 4 个行为参数，步长按剩余误差收敛、0.75 px 死区、永不越过目标；物理键经 kmBoxNet 转为硬件 HID 注入，支持方向过渡、移动脉冲（Lurch）与高频跳跃节拍（Turbo Jump）；SendInput 备用。
-- **可观测与可交付**：`ai_timing.log` v4 分段日志与状态页；逐像素 Alpha 的 ImGui 叠加层（UI 渲染上限 60 FPS）；内嵌 `requireAdministrator` UAC 清单；`make_dist.ps1` 生成自包含分发包并自检依赖；Release **82 / 82** 用例、**16,756** 断言通过。
+- **可观测与可交付**：`ai_timing.log` v4 分段日志与状态页（含 DPI awareness / dpi_scale / 客户区诊断）；逐像素 Alpha 的 ImGui 叠加层（UI 渲染上限 60 FPS，按当前显示器工作区 clamp/等比收缩，处理 WM_DPICHANGED）；exe 清单合并 `requireAdministrator` UAC 与 PerMonitorV2 DPI 感知；`make_dist.ps1` 生成自包含分发包并自检依赖；Release **87 / 87** 用例、**29,497** 断言通过。
 
 ## 架构：采集与推理解耦，稳态 4.18 ms 一轮
 
@@ -110,14 +110,16 @@ C++20 · Win32 / D3D11 / D3D12 · DirectML · ONNX Runtime · YOLO26m · Dear Im
 
 | # | 参数 | 配置键 | 范围 | 代码默认 | 随包配置 | 行为 |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 | 作用范围 / 检测区 | `fov_radius_px` | 40–480 px | 200 | 100 | 目标框中心到准星距离 ≤ 范围才入选；同时决定 ROI 边长（2×FOV+192，32 对齐，288–1152） |
+| 1 | 检测区域边长（吸附半径由其派生） | `roi_side_px` | 100–1152 px | 608 | 416 | ROI 为居中正方形，边长 = 参数值（100 就是 100×100；客户区短边更小则收缩）；吸附半径 = `clamp(ROI/2 − min(96, ROI/6), 40, ROI/2)`，目标框中心到准星距离 ≤ 该半径才入选 |
 | 2 | 控制强度 | `aim_strength` | 5–100% | 35% | 57% | 核心区单帧消除剩余误差的比例；核心区为 25% FOV，外圈按 `((1-x)/(1-core))^1.5` 衰减 |
 | 3 | 平滑 | `smoothing` | 5–95% | 35% | 54% | 步长 EMA 的 α；越小越稳，越大越跟手 |
 | 4 | 瞄准位置 | `bone_preference` | `head` / `chest` | `head` | `chest` | 无关键点模型下的骨骼估算：框顶向下 15% / 38% |
 
 内部固定量：0.75 px 收敛死区、单标准帧限速 40 px、步长夹到不超过剩余距离；方向每帧取当前「准星 → 瞄点」方向，平滑只作用于标量步长、不保留历史方向。因此步长随剩余误差单调收敛，接近目标时进入死区并停住，不会越过目标或产生往复振荡。时间按 60 Hz 标准帧缩放（`dt` 最多等效 4 帧），瞄准部位单帧内不切换。
 
-**手感建议**：从保守值起步——FOV 100–200 px、强度 30–50%、平滑 30–50%、先 `head`；抖动或过冲时先降强度、降平滑（更稳）或缩小范围，跟手不足时再提高平滑与强度。范围越大，候选越多、检测区越大、GPU 负载越高。随包配置（FOV 100 / 强度 57% / 平滑 54% / 胸部 / conf 0.35）是一套实机调校值，不是通用最优值。
+**手感建议**：从保守值起步——ROI 300–600 px（对应吸附半径约 100–200 px）、强度 30–50%、平滑 30–50%、先 `head`；抖动或过冲时先降强度、降平滑（更稳）或缩小 ROI，跟手不足时再提高平滑与强度。ROI 越大，候选越多、检测区越大、GPU 负载越高。随包配置（ROI 416 / 强度 57% / 平滑 54% / 胸部 / conf 0.35）是一套实机调校值，不是通用最优值。
+
+> 旧键 `fov_radius_px` 仅兼容保留：加载时若没有 `roi_side_px`，按 `align32(2×ceil(clamp(fov,40,480))+192)` 迁移到 `roi_side_px`（旧 40/100/170/200/480 → 288/416/544/608/1152）；保存时同时写出 `roi_side_px` 与兼容镜像 `fov_radius_px = clamp((roi_side−192)/2, 40, 480)`。**100×100 的已知代价**：320 模型需 3.2× 上采样（416 模型 4.16×），远离训练尺度，检测分数可能下降，且边缘目标框更易被裁切。
 
 ## 输入时序编排
 
@@ -152,7 +154,7 @@ powershell -ExecutionPolicy Bypass -File scripts\make_dist.ps1    # 生成 dist/
 | `provider` | `auto` / `directml` / `cpu` | `auto` | `auto` |
 | `conf_threshold` | 检测置信度（0.01–0.99） | 0.50 | 0.35 |
 | `target_fps` | 推理循环目标帧率（30–500；超预算不追帧） | 240 | 240 |
-| `fov_radius_px` / `aim_strength` / `smoothing` / `bone_preference` | 瞄准 4 参数 | 200 / 0.35 / 0.35 / `head` | 100 / 0.57 / 0.54 / `chest` |
+| `roi_side_px` / `aim_strength` / `smoothing` / `bone_preference` | 瞄准 4 参数（吸附半径由 ROI 派生） | 608 / 0.35 / 0.35 / `head` | 416 / 0.57 / 0.54 / `chest` |
 | `trigger_vk` | 触发键（按住才输出） | `0x06`（Mouse5） | `1`（左键） |
 | `output_backend` | `kmnet` / `sendinput` | `kmnet` | `kmnet` |
 | `strafe_enabled` 及节奏项 | 输入时序编排开关；过渡 / Lurch / Turbo Jump / 启动延迟（ms） | `true`；50 / 30·20 / 13·11 / 150 | `true`；13 / 13·12 / 12·13 / 135 |
@@ -197,7 +199,7 @@ powershell -ExecutionPolicy Bypass -File scripts\make_dist.ps1    # 生成 dist/
 
 ## 测试
 
-Release x64：**82 / 82** 用例、**16,756** 断言全部通过（doctest 2.4.11；含真实 26m-416 模型的推理契约用例）。覆盖瞄准比例控制 / 滞回 / FOV / 类别优先级、抓屏 ROI 与预处理、无新帧复用（槽位不被覆盖、路径切换清理）、配置默认值 / 夹紧 / JSON 往返、推理输出布局与 NMS、VK → HID 映射与后端映射，以及方向过渡、Lurch、Turbo Jump 的时序。
+Release x64：**87 / 87** 用例、**29,497** 断言全部通过（doctest 2.4.11；含真实 26m-416 模型的推理契约用例）。覆盖瞄准比例控制 / 滞回 / 有效吸附半径 / 类别优先级、抓屏 ROI 单参数语义与预处理、派生半径公式与旧 FOV 迁移、工作区窗口 clamp、无新帧复用（槽位不被覆盖、路径切换清理）、配置默认值 / 夹紧 / JSON 往返、推理输出布局与 NMS、VK → HID 映射与后端映射，以及方向过渡、Lurch、Turbo Jump 的时序。
 
 ```powershell
 build-release\bin\apex_tests.exe

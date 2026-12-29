@@ -66,7 +66,9 @@ AimParams sanitize_params(const AimParams& in) noexcept {
 
 AimParams params_from_config(const config::AppConfig& cfg) noexcept {
     AimParams p{};
-    p.fov_radius_px = static_cast<float>(cfg.fov_radius_px);
+    // 吸附半径由 ROI 边长派生（不再是独立配置项）。engine 会用「实际抓取 ROI」重新派生覆盖，
+    // 这里给出按配置 ROI 派生的基准值（用于离线/测试/无帧场景）。
+    p.fov_radius_px = static_cast<float>(apex::roi_derived_aim_radius_px(cfg.roi_side_px));
     p.aim_strength = static_cast<float>(cfg.aim_strength);
     p.smoothing = static_cast<float>(cfg.smoothing);
     p.prefer_head = cfg.bone_preference != "chest";

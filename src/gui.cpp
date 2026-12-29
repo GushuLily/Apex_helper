@@ -8,10 +8,12 @@
 //       GUI 每帧把 engine 的 overlay_visible 同步到窗口样式；钩子不可用时 GUI 回退轮询热键。
 #include "gui.hpp"
 
+#include "dpi.hpp"
 #include "imgui.h"
 #include "imgui_impl_dx11.h"
 #include "imgui_impl_win32.h"
 #include "strafe.hpp"
+#include "ui_layout.hpp"
 
 #include <d3d11.h>
 #include <windows.h>
@@ -217,7 +219,8 @@ void accumulate_idle(TimingWindow& w, double sleep_ms, double total_ms) {
 
 // 日志固定写到仓库根 _scratch/frame_timing.log：由源文件路径 <root>/src/gui.cpp 推导仓库根，
 // 不依赖进程工作目录或 exe 位置；目录不存在则创建。进程存活期间句柄常驻，每秒追加并 flush 一行。
-FILE* open_frame_timing_log() {
+// startup_line 写在首行（DPI awareness、dpi_scale、窗口/客户区尺寸等启动诊断），随后是格式说明。
+FILE* open_frame_timing_log(const std::string& startup_line) {
     std::error_code ec;
     const std::filesystem::path source = std::filesystem::absolute(std::filesystem::path(__FILE__), ec);
     const std::filesystem::path root = source.parent_path().parent_path();
@@ -226,6 +229,10 @@ FILE* open_frame_timing_log() {
     const std::filesystem::path path = dir / "frame_timing.log";
     FILE* file = _wfopen(path.c_str(), L"wb");
     if (file == nullptr) return nullptr;
+    if (!startup_line.empty()) {
+        std::fputs(startup_line.c_str(), file);
+        std::fputc('\n', file);
+    }
     std::fputs("# apex_helper frame timing log v2 | steady_clock | milliseconds | one aggregated line per ~1s window\n", file);
     std::fputs("# rendered stages: loop = message pump + sync_runtime_state + UI-scale apply | newframe = ImGui Win32/DX11 NewFrame + ImGui::NewFrame | uibuild = draw_overlay | imgui_render = ImGui::Render | d3d_draw = OMSetRenderTargets + ClearRenderTargetView + RenderDrawData | copy = CopyResource(target->staging) | map = Map(READ), blocks until the GPU copy completes | dib_copy = staging->DIB memcpy (row loop when pitches differ) | unmap = Unmap(staging) | ulw = GetWindowRect + UpdateLayeredWindow | sleep = visible-path frame-limiter wait (fills the 1/60 s budget; hidden-loop Sleep(10) is in idle_*) | total = active loop work (message pump..ULW, before the limiter) | interval = whole frame interval including the limiter wait (target 16.667 ms at 60 FPS)\n", file);
     std::fputs("# visible-path frame cap: 60 FPS (16.667 ms budget measured from frame start; frames over budget are neither padded nor caught up)\n", file);
@@ -356,8 +363,14 @@ struct OverlayApp {
     // ImGui
     ImGuiStyle base_style;
     float dpi_scale = 1.0f;
-    float applied_ui_scale = 1.0f;
+    float applied_ui_scale = 1.0f;  // 实际生效的界面缩放（工作区不足时可能小于 cfg.ui_scale）
     float pending_ui_scale = 0.0f;  // >0：下一帧应用
+    bool layout_shrunk = false;     // 最近一次布局因工作区不足按比例收缩
+    bool ui_ready = false;          // ImGui 上下文/样式已初始化，可在 WM_DPICHANGED 中即时重排
+    bool pending_dpi_anchor = false;  // WM_DPICHANGED 早于 ui_ready 时暂存的建议位置
+    int pending_dpi_x = 0;
+    int pending_dpi_y = 0;
+    std::string dpi_awareness;      // 启动时进程/窗口 DPI awareness 名称（状态页/日志用）
     bool chinese_font = false;
     std::string font_name;
 
@@ -378,12 +391,39 @@ struct OverlayApp {
 
 OverlayApp* g_app = nullptr;  // 仅 WndProc 需要在无用户数据指针时访问（极少用到）
 
+// 定义见下方「样式 / 字体 / 缩放」段；WndProc 的 WM_DPICHANGED 需要即时重排。
+void apply_ui_scale(OverlayApp& app, float ui_scale, bool has_anchor, int anchor_x, int anchor_y);
+
 LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     if (ImGui::GetCurrentContext() != nullptr &&
         ImGui_ImplWin32_WndProcHandler(hwnd, msg, wparam, lparam)) {
         return 1;
     }
     switch (msg) {
+        case WM_DPICHANGED:
+            if (g_app != nullptr) {
+                OverlayApp& app = *g_app;
+                // wParam：LOWORD = X DPI，HIWORD = Y DPI（两者相等）；lParam = 系统建议的新窗口矩形
+                // （已按新 DPI 缩放并定位到目标显示器）。重读 dpi_scale 后立即按建议位置 + 工作区适配
+                // 重新计算样式/字体/窗口/离屏目标；工作区不足时仍按比例收缩，不采用超出工作区的尺寸。
+                const UINT new_dpi = HIWORD(wparam);
+                app.dpi_scale = new_dpi >= 48 ? static_cast<float>(new_dpi) / 96.0f
+                                              : dpi::scale_for_window(hwnd);
+                if (!(app.dpi_scale > 0.0f)) app.dpi_scale = 1.0f;
+                const RECT* suggested = reinterpret_cast<const RECT*>(lparam);
+                const int ax = suggested != nullptr ? suggested->left : 0;
+                const int ay = suggested != nullptr ? suggested->top : 0;
+                if (app.ui_ready && app.hwnd != nullptr) {
+                    const float ui_scale = static_cast<float>(std::clamp(app.cfg.ui_scale, 0.5, 3.0));
+                    apply_ui_scale(app, ui_scale, suggested != nullptr, ax, ay);
+                } else {
+                    app.pending_dpi_anchor = suggested != nullptr;
+                    app.pending_dpi_x = ax;
+                    app.pending_dpi_y = ay;
+                }
+                return 0;
+            }
+            break;
         case WM_CLOSE:
             DestroyWindow(hwnd);
             return 0;
@@ -665,22 +705,106 @@ void load_fonts(OverlayApp& app) {
     app.font_name = "ImGui 默认字体";
 }
 
+// 当前窗口所在显示器的工作区（物理像素）；查询失败时回退主显示器工作区。
+RECT work_area_for_window(HWND hwnd) {
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    HMONITOR mon = nullptr;
+    if (hwnd != nullptr && IsWindow(hwnd)) mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    if (mon == nullptr) mon = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    if (mon != nullptr && GetMonitorInfoW(mon, &mi)) return mi.rcWork;
+    RECT work{};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    return work;
+}
+
+RECT work_area_for_point(int x, int y) {
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    const HMONITOR mon = MonitorFromPoint(POINT{x, y}, MONITOR_DEFAULTTONEAREST);
+    if (mon != nullptr && GetMonitorInfoW(mon, &mi)) return mi.rcWork;
+    RECT work{};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    return work;
+}
+
+ui_layout::Rect to_layout_rect(const RECT& r) noexcept {
+    return ui_layout::Rect{r.left, r.top, r.right, r.bottom};
+}
+
+struct LayoutPlan {
+    int x = 0;
+    int y = 0;
+    int width = 0;
+    int height = 0;
+    float scale = 1.0f;
+    bool shrunk = false;
+};
+
+// 计算窗口尺寸/位置：期望物理倍率 = dpi_scale × ui_scale，超出当前显示器工作区则等比收缩；
+// 位置以 anchor（如 WM_DPICHANGED 的建议位置）或当前窗口位置为基准，再 clamp 回工作区。
+LayoutPlan plan_layout(OverlayApp& app, float ui_scale, bool has_anchor, int anchor_x,
+                       int anchor_y) {
+    // WM_DPICHANGED 的建议位置位于目标显示器：按锚点所在显示器取工作区，避免仍用旧显示器工作区。
+    const RECT work = has_anchor ? work_area_for_point(anchor_x + 1, anchor_y + 1)
+                                 : work_area_for_window(app.hwnd);
+    const ui_layout::FitResult fit = ui_layout::fit_to_work_area(
+        app.dpi_scale * ui_scale, kBaseWidth, kBaseHeight, work.right - work.left,
+        work.bottom - work.top);
+    int x = anchor_x;
+    int y = anchor_y;
+    if (!has_anchor) {
+        RECT rc{};
+        GetWindowRect(app.hwnd, &rc);
+        x = rc.left;
+        y = rc.top;
+    }
+    const ui_layout::Placement p =
+        ui_layout::place_in_work_area(x, y, fit.width, fit.height, to_layout_rect(work));
+    LayoutPlan plan;
+    plan.x = p.x;
+    plan.y = p.y;
+    plan.width = p.width;
+    plan.height = p.height;
+    plan.scale = fit.scale;
+    plan.shrunk = fit.shrunk;
+    return plan;
+}
+
 // 应用 DPI × 界面缩放：重建样式（从 base_style 复制后整体缩放）、字号与窗口/离屏渲染尺寸。
-void apply_ui_scale(OverlayApp& app, float ui_scale) {
+// 工作区不足时按比例收缩：字体/样式/窗口/离屏目标全部使用同一个收缩后的倍率，
+// applied_ui_scale 记录实际生效的界面缩放（可能小于 ui_scale），ui_scale 本身（配置值）不变。
+// has_anchor/anchor_x/anchor_y：WM_DPICHANGED 传入系统建议矩形的位置作为锚点。
+void apply_ui_scale(OverlayApp& app, float ui_scale, bool has_anchor, int anchor_x, int anchor_y) {
     ui_scale = std::clamp(ui_scale, 0.5f, 3.0f);
-    const float s = app.dpi_scale * ui_scale;
+    const LayoutPlan plan = plan_layout(app, ui_scale, has_anchor, anchor_x, anchor_y);
+    const float s = plan.scale;
     ImGuiStyle& style = ImGui::GetStyle();
     style = app.base_style;
     style.FontSizeBase = kBaseFontSize * s;
     style.ScaleAllSizes(s);
-    app.applied_ui_scale = ui_scale;
+    app.applied_ui_scale = (app.dpi_scale > 0.0f) ? (s / app.dpi_scale) : ui_scale;
+    app.layout_shrunk = plan.shrunk;
+    app.width = static_cast<UINT>(plan.width);
+    app.height = static_cast<UINT>(plan.height);
+    SetWindowPos(app.hwnd, nullptr, plan.x, plan.y, plan.width, plan.height,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+    if (app.device != nullptr) resize_render_target(app, app.width, app.height);
+}
 
-    const int w = static_cast<int>(std::lround(kBaseWidth * s));
-    const int h = static_cast<int>(std::lround(kBaseHeight * s));
+// 拖动结束后把窗口整体 clamp 回其所在显示器工作区（防止快速拖拽/分辨率变化后出屏）。
+void clamp_window_to_work_area(OverlayApp& app) {
+    if (app.hwnd == nullptr) return;
     RECT rc{};
-    GetWindowRect(app.hwnd, &rc);
-    SetWindowPos(app.hwnd, nullptr, rc.left, rc.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
-    resize_render_target(app, static_cast<UINT>(w), static_cast<UINT>(h));
+    if (!GetWindowRect(app.hwnd, &rc)) return;
+    const RECT work = work_area_for_window(app.hwnd);
+    const ui_layout::Placement p =
+        ui_layout::place_in_work_area(rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top,
+                                      to_layout_rect(work));
+    if (p.x != rc.left || p.y != rc.top) {
+        SetWindowPos(app.hwnd, nullptr, p.x, p.y, 0, 0,
+                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
 }
 
 // ------------------------------------------------------------------ 按键捕获 / 热键回退
@@ -766,14 +890,39 @@ bool draw_tab_aim(OverlayApp& app, const engine::Status& st) {
     bool changed = false;
     config::AppConfig& c = app.cfg;
 
-    // 只保留 4 个瞄准行为参数：吸附范围 / 吸附强度 / 平滑 / 瞄准位置。
+    // 只保留 4 个瞄准行为参数：检测区域边长 / 吸附强度 / 平滑 / 瞄准位置（吸附半径由 ROI 派生）。
     // 其余（核心区比例、衰减指数、单帧限速、死区、NMS、类别策略）均为内部固定值。
     ImGui::SeparatorText("磁吸瞄准（4 个参数，按住触发键生效）");
-    changed |= slider_float("吸附范围/检测区 (px)", c.fov_radius_px, 40.0f, 480.0f, "%.0f px");
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("40–480 px：目标框中心到准星超过该范围不选、不吸。\n"
-                          "同时决定准星区域检测的抓取区域：边长 = 2×范围 + 192px 边距，32 对齐，\n"
-                          "夹在 288..1152 px 内（最大 480 在 2048×1152 客户区仍保留 96px 边距）。");
+    {
+        int roi = std::clamp(c.roi_side_px, apex::kRoiSideMinPx, apex::kRoiSideMaxPx);
+        // 留出右侧只读派生值的空间（滑块 + 同行的“吸附半径≈… · 边距…”）。
+        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x * 0.52f);
+        if (ImGui::SliderInt("检测区域边长 (px)", &roi, apex::kRoiSideMinPx, apex::kRoiSideMaxPx)) {
+            c.roi_side_px = roi;
+            changed = true;
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("100–1152 px：检测区域是客户区中心的正方形，边长 = 本参数（100 就是 100×100，\n"
+                              "不强制 32 对齐）。客户区短边更小时实际区域收缩到短边。\n"
+                              "吸附半径由边长派生、不再单独设置：\n"
+                              "  边距 = min(96, 边长/6)；吸附半径 = clamp(边长/2 − 边距, 40, 边长/2)\n"
+                              "  例：100 → 半径 40/边距 16；416 → 139/69；608 → 208/96；1152 → 480/96。\n"
+                              "100×100 的代价：320 模型需 3.2× 上采样（416 模型 4.16×），远离训练尺度，\n"
+                              "检测分数可能下降，且边缘目标框更易被裁切。");
+        }
+        const int margin = apex::roi_side_margin_px(roi);
+        const int radius = static_cast<int>(apex::roi_derived_aim_radius_px(roi));
+        ImGui::SameLine();
+        ImGui::TextColored(kTextAccent, "吸附半径≈%dpx · 边距%dpx", radius, margin);
+        if (roi < 576) {
+            ImGui::TextColored(kTextWarn,
+                               "ROI < 576px：边距按 ROI/6 缩小（不足 96px），边缘框更易被裁。");
+        }
+        if (st.frame_width > 0 && (st.frame_width != roi || st.frame_height != roi)) {
+            ImGui::TextColored(kTextWarn,
+                               "客户区短边 < ROI：实际检测区域 %dx%d，有效吸附半径≈%dpx。",
+                               st.frame_width, st.frame_height, st.aim_radius_px);
+        }
     }
     changed |= slider_percent("吸附强度", c.aim_strength, 5.0f, 100.0f);
     if (ImGui::IsItemHovered()) {
@@ -804,12 +953,14 @@ bool draw_tab_aim(OverlayApp& app, const engine::Status& st) {
         c.bone_preference = (bone == 1) ? "chest" : "head";
         changed = true;
     }
-    ImGui::TextDisabled("吸附范围同时决定检测区域大小（中心裁切，边长≈2×范围+192px）。");
+    ImGui::TextDisabled("检测区域 = 客户区中心正方形（边长=参数值）；吸附半径由 ROI 派生：");
+    ImGui::TextDisabled("半径 = clamp(ROI/2 − min(96, ROI/6), 40, ROI/2)，选靶/磁吸共用。");
     if (st.frame_width > 0) {
-        ImGui::TextDisabled("当前区域 %dx%d · 客户区 %dx%d", st.frame_width, st.frame_height,
-                            st.frame_client_width, st.frame_client_height);
+        ImGui::TextDisabled("当前区域 %dx%d · 客户区 %dx%d · 有效半径 %dpx", st.frame_width,
+                            st.frame_height, st.frame_client_width, st.frame_client_height,
+                            st.aim_radius_px);
     }
-    ImGui::TextDisabled("比例磁吸：核心区 25%% FOV 满磁力、边缘弱吸；近中心自动收敛");
+    ImGui::TextDisabled("比例磁吸：核心区 25%% 吸附半径满磁力、边缘弱吸；近中心自动收敛");
     ImGui::TextDisabled("（死区 0.75px、不越过目标、候选滞回），不再绕圈。");
     ImGui::TextDisabled("内部固定：限速 40px、边缘指数 1.5、重复框去重 0.65；选靶敌人→倒地。");
 
@@ -1074,12 +1225,45 @@ bool draw_tab_status(OverlayApp& app, const engine::Status& st) {
         if (!st.model_error.empty()) kv("模型错误", st.model_error);
         if (!st.fallback_reason.empty()) kv("回退原因", st.fallback_reason);
         if (!st.output_layout.empty()) kv("输出布局", st.output_layout);
-        if (st.capture_active) {
-            kv("抓屏", format("%s · 检测区域 %dx%d（客户区 %dx%d）", st.capture_mode.c_str(),
-                              st.frame_width, st.frame_height, st.frame_client_width,
-                              st.frame_client_height));
-        } else {
-            kv("抓屏", st.capture_mode.empty() ? std::string("—") : st.capture_mode);
+        kv("抓屏", st.capture_active ? st.capture_mode
+                                     : (st.capture_mode.empty() ? std::string("—") : st.capture_mode));
+        {
+            // 检测区域行固定 2 行：语义=参数值边长（ROI），右侧显示派生吸附半径/边距与实际抓取尺寸。
+            // 固定行高避免目标/抓屏状态变化导致下方控件抖动。
+            const int cfg_roi = std::clamp(c.roi_side_px, apex::kRoiSideMinPx, apex::kRoiSideMaxPx);
+            const int cfg_margin = apex::roi_side_margin_px(cfg_roi);
+            const int cfg_radius = static_cast<int>(apex::roi_derived_aim_radius_px(cfg_roi));
+            std::string region_text =
+                format("ROI 配置 %dpx → 吸附半径 %dpx · 边距 %dpx\n", cfg_roi, cfg_radius,
+                       cfg_margin);
+            if (st.capture_active && st.frame_width > 0) {
+                region_text += format("实际 %dx%d · 有效半径 %dpx · 客户区 %dx%d", st.frame_width,
+                                      st.frame_height, st.aim_radius_px, st.frame_client_width,
+                                      st.frame_client_height);
+            } else {
+                region_text += "实际 — · 客户区 —";
+            }
+            kv_lines("检测区域", region_text, 2);
+        }
+        {
+            // DPI 诊断三件套（固定 2 行）：进程 awareness、dpi_scale、客户区（物理像素）。
+            // 1080p@125% 若误为 DPI unaware，这里会看到 1536x864 而不是 1920x1080。
+            const std::string awareness =
+                app.dpi_awareness.empty() ? dpi::window_awareness_name(app.hwnd) : app.dpi_awareness;
+            RECT win_rc{};
+            RECT client_rc{};
+            GetWindowRect(app.hwnd, &win_rc);
+            GetClientRect(app.hwnd, &client_rc);
+            const int win_w = win_rc.right - win_rc.left;
+            const int win_h = win_rc.bottom - win_rc.top;
+            const int client_w = client_rc.right - client_rc.left;
+            const int client_h = client_rc.bottom - client_rc.top;
+            std::string dpi_text =
+                format("感知 %s · dpi_scale %.3f\n", awareness.c_str(), app.dpi_scale);
+            dpi_text += format("窗口 %dx%d · 客户区 %dx%d · 界面 %.2f×%s", win_w, win_h, client_w,
+                               client_h, app.applied_ui_scale,
+                               app.layout_shrunk ? "（工作区不足，已收缩）" : "");
+            kv_lines("DPI", dpi_text, 2);
         }
         if (!st.capture_error.empty()) kv("抓屏信息", st.capture_error);
         kv("检测 / 触发", format("区域内 %d 个检测 · 触发键%s", st.detection_count,
@@ -1179,6 +1363,8 @@ bool draw_tab_status(OverlayApp& app, const engine::Status& st) {
         app.pending_ui_scale = static_cast<float>(std::clamp(c.ui_scale, 0.5, 3.0));
         changed = true;
     }
+    ImGui::TextDisabled("实际生效 %.2f×（DPI %.2f × 界面缩放 %.2f%s）", app.applied_ui_scale,
+                        app.dpi_scale, c.ui_scale, app.layout_shrunk ? "；工作区不足已收缩" : "");
     ImGui::AlignTextToFramePadding();
     ImGui::Text("显隐热键：");
     ImGui::SameLine();
@@ -1411,13 +1597,23 @@ void draw_overlay(OverlayApp& app) {
                 if (delta.x != 0.0f || delta.y != 0.0f) {
                     RECT rc{};
                     GetWindowRect(app.hwnd, &rc);
-                    SetWindowPos(app.hwnd, nullptr,
-                                 rc.left + static_cast<int>(std::lround(delta.x)),
-                                 rc.top + static_cast<int>(std::lround(delta.y)), 0, 0,
+                    const int w = rc.right - rc.left;
+                    const int h = rc.bottom - rc.top;
+                    const int nx = rc.left + static_cast<int>(std::lround(delta.x));
+                    const int ny = rc.top + static_cast<int>(std::lround(delta.y));
+                    // 拖动过程中实时按目标显示器工作区 clamp，窗口不会拖出屏幕（含多屏不同尺寸）。
+                    const RECT work = work_area_for_point(nx + w / 2, ny + h / 2);
+                    const ui_layout::Placement p =
+                        ui_layout::place_in_work_area(nx, ny, w, h, to_layout_rect(work));
+                    SetWindowPos(app.hwnd, nullptr, p.x, p.y, 0, 0,
                                  SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
                 }
             }
-            if (ImGui::IsItemDeactivated()) ReleaseCapture();
+            if (ImGui::IsItemDeactivated()) {
+                ReleaseCapture();
+                // 拖动结束再兜底 clamp 一次（快速甩动/期间显示器或分辨率变化）。
+                clamp_window_to_work_area(app);
+            }
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("按住拖动叠加层");
         }
     }
@@ -1608,8 +1804,8 @@ void sync_runtime_state(OverlayApp& app) {
 
 // ------------------------------------------------------------------ 入口
 int run(HINSTANCE instance, engine::Engine& engine, const config::AppConfig& initial_config) {
-    // 让窗口/字体按系统 DPI 感知（需在创建窗口前调用；1.93 后端内部使用 SetProcessDpiAwarenessContext）。
-    ImGui_ImplWin32_EnableDpiAwareness();
+    // DPI 感知：清单声明 PerMonitorV2，main.cpp 在 engine.start() 之前已做带返回值的运行时兜底
+    // （dpi::ensure_per_monitor_v2）。这里不再调用返回 void 的 ImGui 辅助函数，只读取真实 DPI。
 
     OverlayApp app;
     app.instance = instance;
@@ -1646,14 +1842,24 @@ int run(HINSTANCE instance, engine::Engine& engine, const config::AppConfig& ini
         g_app = nullptr;
         return 2;
     }
-    // 创建窗口后查询真实 DPI，并把客户区调整到 基准尺寸 × DPI × 界面缩放。
-    app.dpi_scale = ImGui_ImplWin32_GetDpiScaleForHwnd(app.hwnd);
+    // 创建窗口后查询真实 DPI（PerMonitorV2 下为物理 DPI，例如 150% -> 1.5），
+    // 并按当前显示器工作区适配初始窗口：基准尺寸 × DPI × 界面缩放，超出工作区则等比收缩。
+    app.dpi_scale = dpi::scale_for_window(app.hwnd);
     if (!(app.dpi_scale > 0.0f)) app.dpi_scale = 1.0f;
-    width = static_cast<int>(std::lround(kBaseWidth * ui_scale * app.dpi_scale));
-    height = static_cast<int>(std::lround(kBaseHeight * ui_scale * app.dpi_scale));
-    SetWindowPos(app.hwnd, nullptr, work.left + 32, work.top + 32, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
-    app.width = static_cast<UINT>(width);
-    app.height = static_cast<UINT>(height);
+    app.dpi_awareness = dpi::window_awareness_name(app.hwnd);
+    {
+        const RECT mon_work = work_area_for_window(app.hwnd);
+        const ui_layout::FitResult fit = ui_layout::fit_to_work_area(
+            app.dpi_scale * ui_scale, kBaseWidth, kBaseHeight, mon_work.right - mon_work.left,
+            mon_work.bottom - mon_work.top);
+        const ui_layout::Placement p =
+            ui_layout::place_in_work_area(work.left + 32, work.top + 32, fit.width, fit.height,
+                                          to_layout_rect(mon_work));
+        SetWindowPos(app.hwnd, nullptr, p.x, p.y, p.width, p.height,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        app.width = static_cast<UINT>(p.width);
+        app.height = static_cast<UINT>(p.height);
+    }
 
     if (!create_d3d(app)) {
         const std::wstring msg = L"初始化 D3D11 离屏渲染失败：\n" +
@@ -1679,7 +1885,9 @@ int run(HINSTANCE instance, engine::Engine& engine, const config::AppConfig& ini
     load_fonts(app);
     ImGui_ImplWin32_Init(app.hwnd);
     ImGui_ImplDX11_Init(app.device, app.context);
-    apply_ui_scale(app, ui_scale);
+    apply_ui_scale(app, ui_scale, app.pending_dpi_anchor, app.pending_dpi_x, app.pending_dpi_y);
+    app.pending_dpi_anchor = false;
+    app.ui_ready = true;
 
     // 初始显示状态与引擎一致（引擎启动时 overlay_visible=true）。
     app.applied_visible = engine.overlay_visible();
@@ -1689,7 +1897,29 @@ int run(HINSTANCE instance, engine::Engine& engine, const config::AppConfig& ini
     }
 
     // 帧耗时日志：句柄常驻，每秒写一行聚合；路径由源文件位置推导到 <repo>/_scratch/frame_timing.log。
-    FILE* timing_log = open_frame_timing_log();
+    // 首行写启动诊断（DPI awareness/dpi_scale/窗口与客户区尺寸/ROI 与派生吸附半径），便于实机核对。
+    std::string startup_line = "# startup: ";
+    {
+        RECT wr{};
+        RECT cr{};
+        GetWindowRect(app.hwnd, &wr);
+        GetClientRect(app.hwnd, &cr);
+        const RECT wa = work_area_for_window(app.hwnd);
+        const dpi::RuntimeAwareness& rt = dpi::runtime_awareness();
+        startup_line += format(
+            "awareness=%s runtime_set=%s(err=%lu) dpi_scale=%.3f ui_scale=%.2f applied=%.2f "
+            "window=%dx%d@(%d,%d) client=%dx%d work=(%d,%d)-(%d,%d) roi_side_px=%d "
+            "aim_radius=%d margin=%d",
+            app.dpi_awareness.c_str(), rt.result.c_str(), rt.error, app.dpi_scale,
+            static_cast<double>(app.cfg.ui_scale), static_cast<double>(app.applied_ui_scale),
+            static_cast<int>(wr.right - wr.left), static_cast<int>(wr.bottom - wr.top),
+            static_cast<int>(wr.left), static_cast<int>(wr.top),
+            static_cast<int>(cr.right - cr.left), static_cast<int>(cr.bottom - cr.top), wa.left,
+            wa.top, wa.right, wa.bottom, app.cfg.roi_side_px,
+            static_cast<int>(apex::roi_derived_aim_radius_px(app.cfg.roi_side_px)),
+            apex::roi_side_margin_px(app.cfg.roi_side_px));
+    }
+    FILE* timing_log = open_frame_timing_log(startup_line);
     FramePacer pacer;
     TimingWindow timing_window;
     timing_window.start = Clock::now();
@@ -1722,7 +1952,7 @@ int run(HINSTANCE instance, engine::Engine& engine, const config::AppConfig& ini
             continue;
         }
         if (app.pending_ui_scale > 0.0f) {
-            if (app.pending_ui_scale != app.applied_ui_scale) apply_ui_scale(app, app.pending_ui_scale);
+            apply_ui_scale(app, app.pending_ui_scale, false, 0, 0);
             app.pending_ui_scale = 0.0f;
         }
         times.ms[kStageLoop] = ms_between(frame_start, Clock::now());

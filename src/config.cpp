@@ -76,7 +76,9 @@ json to_json(const AppConfig& c) {
     j["conf_threshold"] = c.conf_threshold;
     j["target_fps"] = c.target_fps;
 
-    j["fov_radius_px"] = c.fov_radius_px;
+    // 新语义主键：检测区域边长。旧键仅作降级兼容镜像（按旧 ROI 公式反算，保持旧版本看到的 ROI 一致）。
+    j["roi_side_px"] = c.roi_side_px;
+    j["fov_radius_px"] = apex::legacy_fov_from_roi_side(c.roi_side_px);
     j["aim_strength"] = c.aim_strength;
     j["smoothing"] = c.smoothing;
     j["trigger_vk"] = c.trigger_vk;
@@ -121,7 +123,7 @@ void clamp(AppConfig& c) {
     c.conf_threshold = clamp_d(c.conf_threshold, 0.01, 0.99, d.conf_threshold);
     c.target_fps = std::clamp(c.target_fps, kTargetFpsMin, kTargetFpsMax);
 
-    c.fov_radius_px = clamp_d(c.fov_radius_px, apex::kAimFovMinPx, apex::kAimFovMaxPx, d.fov_radius_px);
+    c.roi_side_px = std::clamp(c.roi_side_px, apex::kRoiSideMinPx, apex::kRoiSideMaxPx);
     c.aim_strength = clamp_d(c.aim_strength, 0.05, 1.0, d.aim_strength);
     c.smoothing = clamp_d(c.smoothing, 0.05, 0.95, d.smoothing);
     c.trigger_vk = std::clamp(c.trigger_vk, 0, 254);
@@ -177,7 +179,30 @@ bool load_config(const std::string& path, AppConfig& out, std::string& err) {
     c.conf_threshold = get_or(j, "conf_threshold", c.conf_threshold);
     c.target_fps = get_or(j, "target_fps", c.target_fps);
 
-    c.fov_radius_px = get_or(j, "fov_radius_px", c.fov_radius_px);
+    // 新键优先；缺失/类型不符时按旧键迁移（保留旧配置的检测区域大小）；两者都不可用时保留默认 608。
+    {
+        bool have_roi = false;
+        const auto it_roi = j.find("roi_side_px");
+        if (it_roi != j.end() && it_roi->is_number()) {
+            try {
+                const double v = it_roi->get<double>();
+                if (std::isfinite(v)) {
+                    c.roi_side_px = static_cast<int>(std::lround(v));
+                    have_roi = true;
+                }
+            } catch (...) {
+            }
+        }
+        if (!have_roi) {
+            const auto it_fov = j.find("fov_radius_px");
+            if (it_fov != j.end() && it_fov->is_number()) {
+                try {
+                    c.roi_side_px = apex::legacy_fov_to_roi_side(it_fov->get<double>());
+                } catch (...) {
+                }
+            }
+        }
+    }
     c.aim_strength = get_or(j, "aim_strength", c.aim_strength);
     c.smoothing = get_or(j, "smoothing", c.smoothing);
     c.trigger_vk = get_or(j, "trigger_vk", c.trigger_vk);

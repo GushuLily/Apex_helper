@@ -2,7 +2,7 @@
 // 抓屏模块（t2）：
 //   Capture::init() -> acquire(Frame&) -> shutdown()
 //   抓取范围：默认只抓 Apex 客户区中心的正方形检测区域（准星区域检测，见下）；
-//            region 由 FOV 半径推导，DXGI 只把该区域 CopySubresourceRegion 到小 staging，
+//            region 边长 = roi_side_px 参数（客户区短边更小时收缩），DXGI 只把该区域 CopySubresourceRegion 到小 staging，
 //            Map 只回读区域像素（回读带宽随边长平方下降）。
 //   主路径  ：DXGI Desktop Duplication（Apex 窗口所在显示器的 OutputDuplication）
 //   回退路径：PrintWindow(PW_CLIENTONLY | PW_RENDERFULLCONTENT)，失败时 BitBlt
@@ -11,7 +11,7 @@
 //   - acquire 成功时 out 为“客户区中心检测区域、紧密排列（stride = width * 4）的 BGRA 帧”，
 //     out.origin_x/y 为区域相对客户区左上角的偏移，out.client_width/height 为完整客户区尺寸；
 //   - DXGI 路径：GPU 侧 CopySubresourceRegion 只把中心区域拷到区域大小的 staging，
-//     Map 只回读区域；区域尺寸（随 FOV 或客户区变化）变化时重建 staging；
+//     Map 只回读区域；区域尺寸（随配置 ROI 或客户区变化）变化时重建 staging；
 //   - 回退路径 PrintWindow/BitBlt 仍抓客户区（其接口限制），随后在 CPU 侧裁出同一中心区域；
 //   - acquire 返回 false 表示这一轮没有新帧（AcquireNextFrame 超时 / 仅光标更新 /
 //     窗口最小化、隐藏或已不存在 / 抓取失败），此时 out 保持调用前的内容不变；
@@ -122,16 +122,14 @@ struct CenterCrop {
     }
 };
 
-// 纯函数：由吸附范围 FOV 半径推导检测区域边长（不依赖客户区）。
-//   side = round_up_to_32(2 * ceil(clamp(fov,40,480)) + 2*96)，clamp 到 [288, 1152]。
-//   FOV 边界目标距中心 <= fov，而区域半边长 >= ceil(fov)+96，保证目标（及其余量）在区域内。
-int detect_region_side_for_fov(float fov_radius_px) noexcept;
+// 纯函数：检测区域边长 = 参数值。参数夹到 [100, 1152]；非正按默认 608 处理。
+//   100 就是 100×100；不强制 32 对齐（GPU/CPU 预处理与 letterbox 支持任意方形尺寸）。
+int detect_region_side_for_roi(int roi_side_px) noexcept;
 
-// 纯函数：客户区 client_width x client_height 内的中心检测区域（居中、边长同上，
-// 若客户区短边小于边长则收缩到短边偶数像素，保证不越出客户区）。
-// 非法客户区返回无效 CenterCrop；fov 非有限/非正按默认 200 处理，超过 480 按 480 处理。
-CenterCrop center_region_for_fov(int client_width, int client_height,
-                                 float fov_radius_px) noexcept;
+// 纯函数：客户区 client_width x client_height 内的中心检测区域（居中、边长 = detect_region_side_for_roi）。
+//   若客户区短边小于 ROI 边长，则收缩到客户区短边（可能为奇数），保证不越出客户区。
+//   非法客户区返回无效 CenterCrop。
+CenterCrop center_region_for_roi(int client_width, int client_height, int roi_side_px) noexcept;
 
 // 标题或类名中是否包含 "apex"（ASCII 不区分大小写）。纯函数，供 find_apex_window 与测试使用。
 bool window_name_matches_apex(std::wstring_view title, std::wstring_view class_name);
@@ -213,10 +211,10 @@ public:
     bool using_fallback() const noexcept;
     HWND window() const noexcept;
 
-    // 更新检测区域对应的吸附范围（px；clamp 到 [40,480]；非有限值按 200 处理）。
+    // 更新检测区域边长（px；clamp 到 [100,1152]；非正按默认 608 处理）。
     // 下一次 acquire 生效；区域尺寸变化会自动重建 staging。线程安全：仅由抓屏线程调用。
-    void set_fov_radius(float fov_radius_px) noexcept;
-    float fov_radius_px() const noexcept;
+    void set_roi_side_px(int roi_side_px) noexcept;
+    int roi_side_px() const noexcept;
 
     // 最近一次错误或回退原因（UTF-8，诊断用）。init 成功走 DXGI 路径时清空。
     const std::string& last_error() const noexcept;

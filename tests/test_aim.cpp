@@ -231,18 +231,19 @@ TEST_CASE("aim: 骨骼优先——头/胸瞄点、按比例磁吸与目标信息
 TEST_CASE("aim: AppConfig 瞄准段映射到 AimParams（仅 4 个行为参数）") {
     const config::AppConfig cfg = config::default_config();
     const aim::AimParams p = aim::params_from_config(cfg);
-    CHECK(p.fov_radius_px == doctest::Approx(200.0f));
+    // 默认 ROI 608 -> 派生吸附半径 208（margin 96）。
+    CHECK(p.fov_radius_px == doctest::Approx(208.0f));
     CHECK(p.aim_strength == doctest::Approx(0.35f));
     CHECK(p.smoothing == doctest::Approx(0.35f));
     CHECK(p.prefer_head == true);
 
     config::AppConfig custom = config::default_config();
-    custom.fov_radius_px = 320.0;
+    custom.roi_side_px = 416;  // 416 -> margin min(96,69)=69，半径 208-69=139
     custom.aim_strength = 0.6;
     custom.smoothing = 0.2;
     custom.bone_preference = "chest";
     const aim::AimParams cp = aim::params_from_config(custom);
-    CHECK(cp.fov_radius_px == doctest::Approx(320.0f));
+    CHECK(cp.fov_radius_px == doctest::Approx(139.0f));
     CHECK(cp.aim_strength == doctest::Approx(0.6f));
     CHECK(cp.smoothing == doctest::Approx(0.2f));
     CHECK(cp.prefer_head == false);

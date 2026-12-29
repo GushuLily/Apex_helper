@@ -38,7 +38,7 @@ struct CaptureFeed::Impl {
     CaptureFeedState st;
     unsigned long long dropped = 0;
     std::atomic<bool> running{false};
-    std::atomic<float> fov_radius_px{200.0f};
+    std::atomic<int> roi_side_px{apex::kRoiSideDefaultPx};
 
     // 零拷贝 GPU 输出请求（aim 线程写，抓屏线程读）。
     std::atomic<int> desired_gpu_model{0};
@@ -264,7 +264,7 @@ struct CaptureFeed::Impl {
 
         for (;;) {
             if (stop_requested()) break;
-            capture.set_fov_radius(fov_radius_px.load(std::memory_order_relaxed));
+            capture.set_roi_side_px(roi_side_px.load(std::memory_order_relaxed));
 
             if (!capture.initialized()) {
                 const HWND hwnd = find_apex_window();
@@ -511,15 +511,14 @@ void CaptureFeed::stop() {
     }
 }
 
-void CaptureFeed::set_fov_radius(float fov_radius_px) noexcept {
-    if (!std::isfinite(fov_radius_px) || fov_radius_px <= 0.0f) fov_radius_px = 200.0f;
-    fov_radius_px = std::clamp(fov_radius_px, static_cast<float>(apex::kAimFovMinPx),
-                               static_cast<float>(apex::kAimFovMaxPx));
-    impl_->fov_radius_px.store(fov_radius_px, std::memory_order_relaxed);
+void CaptureFeed::set_roi_side_px(int roi_side_px) noexcept {
+    if (roi_side_px <= 0) roi_side_px = apex::kRoiSideDefaultPx;
+    roi_side_px = std::clamp(roi_side_px, apex::kRoiSideMinPx, apex::kRoiSideMaxPx);
+    impl_->roi_side_px.store(roi_side_px, std::memory_order_relaxed);
 }
 
-float CaptureFeed::fov_radius_px() const noexcept {
-    return impl_->fov_radius_px.load(std::memory_order_relaxed);
+int CaptureFeed::roi_side_px() const noexcept {
+    return impl_->roi_side_px.load(std::memory_order_relaxed);
 }
 
 CaptureFeed::Consume CaptureFeed::consume(Frame& out, unsigned timeout_ms, bool* reused,

@@ -1017,8 +1017,8 @@ struct Engine::Impl {
             const ConfigPtr cfgp = config_snapshot();
             const config::AppConfig& c = *cfgp;
             Clock::time_point iter_start = Clock::now();
-            // 吸附范围同时决定中心检测区域边长；变化在抓屏线程下一次 acquire 生效（重建 staging）。
-            if (capture_feed) capture_feed->set_fov_radius(static_cast<float>(c.fov_radius_px));
+            // 检测区域边长（ROI）直接来自配置；变化在抓屏线程下一次 acquire 生效（重建 staging/GPU 池）。
+            if (capture_feed) capture_feed->set_roi_side_px(c.roi_side_px);
 
             // ---------- 1) 模型：路径 / provider / 设备 / 归一化 / 抓屏适配器 变化时重建会话 ----------
             const std::string model_path = config::resolve_path(exe_dir, c.model_path);
@@ -1386,7 +1386,13 @@ struct Engine::Impl {
 
             // ---------- 6) 自瞄（触发键按住才输出） ----------
             const Clock::time_point aim_start = Clock::now();
-            const aim::AimParams aim_params = aim::params_from_config(c);
+            // 有效吸附半径按「实际抓取 ROI 边长」派生（客户区过小时实际 ROI 会小于配置值），
+            // 保证选靶半径 <= ROI 半宽，且与当前帧坐标系严格一致。
+            const int roi_actual_side = std::max(1, std::min(frame.width, frame.height));
+            const float effective_aim_radius =
+                static_cast<float>(apex::roi_derived_aim_radius_px(roi_actual_side));
+            aim::AimParams aim_params = aim::params_from_config(c);
+            aim_params.fov_radius_px = effective_aim_radius;
             aim.set_params(aim_params);
             // 准星始终是完整客户区中心；检测区域居中，但客户区尺寸变化时两者都要按新客户区重算。
             const int client_w = frame.client_width > 0 ? frame.client_width : frame.width;
@@ -1399,7 +1405,7 @@ struct Engine::Impl {
                 screen, crosshair_x, crosshair_y, aim_params.fov_radius_px, kTargetClassPriority);
             const int aim_candidates = static_cast<int>(aim_input.size());
             const bool trigger_down = c.trigger_vk != 0 && (::GetAsyncKeyState(c.trigger_vk) & 0x8000) != 0;
-            // 检测区域尺寸/原点或客户区尺寸变化（FOV 调整、2048x1152 <-> 2560x1440）：
+            // 检测区域尺寸/原点或客户区尺寸变化（ROI 调整、2048x1152 <-> 2560x1440）：
             // 屏幕坐标基准改变，必须丢弃旧目标框与平滑状态；否则旧坐标会参与滞回/复位判定。
             if (frame.width != last_aim_frame_w || frame.height != last_aim_frame_h ||
                 frame.origin_x != last_aim_origin_x || frame.origin_y != last_aim_origin_y ||
@@ -1471,6 +1477,8 @@ struct Engine::Impl {
                 s.frame_origin_y = frame.origin_y;
                 s.frame_client_width = client_w;
                 s.frame_client_height = client_h;
+                s.roi_side_px = c.roi_side_px;
+                s.aim_radius_px = static_cast<int>(std::lround(effective_aim_radius));
                 s.model_ready = detector.ready();
                 s.provider = detector.provider();
                 s.output_layout = detector.output_layout();
@@ -1646,7 +1654,7 @@ bool Engine::start(const config::AppConfig& initial_config, std::string* err) {
     d.store_config(initial_config);
     // 抓屏线程先于 aim 线程启动：持续抓帧/回读，aim 线程只消费最新帧。
     d.capture_feed = std::make_unique<apex::CaptureFeed>();
-    d.capture_feed->set_fov_radius(static_cast<float>(d.config_snapshot()->fov_radius_px));
+    d.capture_feed->set_roi_side_px(d.config_snapshot()->roi_side_px);
     d.capture_feed->start();
 
     // 启动身法线程前读取初始键位映射（autoexec.cfg 相对 exe 目录 / 绝对路径）。
