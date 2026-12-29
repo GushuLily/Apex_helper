@@ -14,8 +14,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -249,39 +251,151 @@ private:
     void* bits_ = nullptr;
 };
 
-struct ApexSearch {
-    DWORD own_pid = 0;
-    HWND found = nullptr;
-};
-
-BOOL CALLBACK enum_apex_windows(HWND hwnd, LPARAM lparam) {
-    auto* search = reinterpret_cast<ApexSearch*>(lparam);
-    DWORD pid = 0;
-    GetWindowThreadProcessId(hwnd, &pid);
-    if (pid == search->own_pid) return TRUE;  // 跳过本进程窗口（叠加层）
-    if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return TRUE;
-
-    wchar_t title[512] = {};
-    wchar_t cls[256] = {};
-    GetWindowTextW(hwnd, title, static_cast<int>(std::size(title)));
-    GetClassNameW(hwnd, cls, static_cast<int>(std::size(cls)));
-    if (!window_name_matches_apex(title, cls)) return TRUE;
-
-    RECT rc{};
-    if (!GetClientRect(hwnd, &rc)) return TRUE;
-    if (rc.right - rc.left <= 0 || rc.bottom - rc.top <= 0) return TRUE;
-
-    // EnumWindows 按 Z 序回调：第一个满足条件的窗口就是结果。
-    search->found = hwnd;
-    return FALSE;
-}
-
 }  // namespace
 
 // ---- 自由函数 ----
 
 bool window_name_matches_apex(std::wstring_view title, std::wstring_view class_name) {
     return contains_apex_ci(title) || contains_apex_ci(class_name);
+}
+
+namespace {
+
+wchar_t ascii_lower_w(wchar_t c) noexcept {
+    return (c >= L'A' && c <= L'Z') ? static_cast<wchar_t>(c - L'A' + L'a') : c;
+}
+
+std::wstring ascii_lower_copy(std::wstring_view s) {
+    std::wstring out(s);
+    for (wchar_t& c : out) c = ascii_lower_w(c);
+    return out;
+}
+
+std::wstring trim_ascii(std::wstring_view s) {
+    std::size_t b = 0;
+    std::size_t e = s.size();
+    while (b < e && (s[b] == L' ' || s[b] == L'\t' || s[b] == L'\r' || s[b] == L'\n')) ++b;
+    while (e > b && (s[e - 1] == L' ' || s[e - 1] == L'\t' || s[e - 1] == L'\r' ||
+                     s[e - 1] == L'\n')) {
+        --e;
+    }
+    return std::wstring(s.substr(b, e - b));
+}
+
+bool equals_ci_ascii(std::wstring_view a, std::wstring_view b) noexcept {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (ascii_lower_w(a[i]) != ascii_lower_w(b[i])) return false;
+    }
+    return true;
+}
+
+// 标题是否精确为 "Apex Legends"（去首尾空白、ASCII 大小写不敏感）。
+bool title_is_exact_apex_legends(std::wstring_view title) {
+    return equals_ci_ascii(trim_ascii(title), L"Apex Legends");
+}
+
+// 已知的 Apex 游戏窗口类（仅作非进程名回退的加分项；进程名 r5apex*.exe 才是权威）。
+bool is_known_apex_window_class(std::wstring_view class_name) {
+    return equals_ci_ascii(trim_ascii(class_name), L"UnityWndClass") ||
+           equals_ci_ascii(trim_ascii(class_name), L"Valve001");
+}
+
+}  // namespace
+
+bool process_name_matches_apex(std::wstring_view process_name) noexcept {
+    const std::size_t slash = process_name.find_last_of(L"\\/");
+    const std::wstring_view base =
+        slash == std::wstring_view::npos ? process_name : process_name.substr(slash + 1);
+    const std::wstring lower = ascii_lower_copy(trim_ascii(base));
+    // Apex 正式进程为 r5apex.exe；DX12/DX11 测试分支为 r5apex_dx12.exe / r5apex_dx11.exe。
+    return lower == L"r5apex.exe" || lower == L"r5apex_dx12.exe" || lower == L"r5apex_dx11.exe";
+}
+
+ApexWindowMatch match_apex_window(const WindowCandidate& candidate) noexcept {
+    if (process_name_matches_apex(candidate.process_name)) return ApexWindowMatch::GameProcess;
+    if (!window_name_matches_apex(candidate.title, candidate.class_name)) {
+        return ApexWindowMatch::None;
+    }
+    if (title_is_exact_apex_legends(candidate.title) ||
+        is_known_apex_window_class(candidate.class_name)) {
+        return ApexWindowMatch::ExactTitleOrGameClass;
+    }
+    return ApexWindowMatch::TitleSubstring;
+}
+
+const char* apex_window_match_name(ApexWindowMatch match) noexcept {
+    switch (match) {
+        case ApexWindowMatch::GameProcess: return "process";
+        case ApexWindowMatch::ExactTitleOrGameClass: return "exact-title-or-class";
+        case ApexWindowMatch::TitleSubstring: return "title-substring";
+        default: return "none";
+    }
+}
+
+bool apex_window_better(const WindowCandidate& a, const WindowCandidate& b) noexcept {
+    const ApexWindowMatch ma = match_apex_window(a);
+    const ApexWindowMatch mb = match_apex_window(b);
+    if (ma != mb) return static_cast<int>(ma) > static_cast<int>(mb);
+    if (a.covers_monitor != b.covers_monitor) return a.covers_monitor;
+    const long long area_a =
+        static_cast<long long>(a.client_width) * static_cast<long long>(a.client_height);
+    const long long area_b =
+        static_cast<long long>(b.client_width) * static_cast<long long>(b.client_height);
+    if (area_a != area_b) return area_a > area_b;
+    return a.z_order < b.z_order;  // 完全同级时取 Z 序靠前（最上层）
+}
+
+std::size_t select_apex_window_index(const std::vector<WindowCandidate>& candidates) noexcept {
+    const std::size_t npos = candidates.size();
+    auto usable = [](const WindowCandidate& c) noexcept {
+        return c.top_level && c.visible && !c.minimized && !c.tool_window && !c.owned &&
+               !c.own_process && c.client_width > 0 && c.client_height > 0;
+    };
+    // 只要场上存在 r5apex 进程候选（哪怕最小化/不可用），就绝不回退到标题/类名匹配的其它窗口，
+    // 避免游戏加载/最小化时抓到浏览器/启动器/EA app 等"同名"窗口。
+    bool any_game_process = false;
+    for (const WindowCandidate& c : candidates) {
+        if (c.top_level && !c.own_process && !c.tool_window && !c.owned &&
+            match_apex_window(c) == ApexWindowMatch::GameProcess) {
+            any_game_process = true;
+            break;
+        }
+    }
+    std::size_t best = npos;
+    for (std::size_t i = 0; i < candidates.size(); ++i) {
+        const WindowCandidate& c = candidates[i];
+        if (!usable(c)) continue;
+        const ApexWindowMatch m = match_apex_window(c);
+        if (m == ApexWindowMatch::None) continue;
+        if (any_game_process && m != ApexWindowMatch::GameProcess) continue;
+        if (best == npos || apex_window_better(c, candidates[best])) best = i;
+    }
+    return best;
+}
+
+WindowMode classify_window_mode(const CaptureRect& client_on_screen,
+                                const CaptureRect& monitor_rect, bool style_popup,
+                                bool style_caption) noexcept {
+    (void)style_popup;
+    const bool covers = monitor_rect.width() > 0 && monitor_rect.height() > 0 &&
+                        client_on_screen.left <= monitor_rect.left &&
+                        client_on_screen.top <= monitor_rect.top &&
+                        client_on_screen.right >= monitor_rect.right &&
+                        client_on_screen.bottom >= monitor_rect.bottom;
+    // 无标题栏（WS_CAPTION 缺失）视为无边框；WS_POPUP 只是常见实现方式，不强制要求。
+    const bool borderless = !style_caption;
+    if (covers) return borderless ? WindowMode::FullscreenBorderless : WindowMode::Fullscreen;
+    return borderless ? WindowMode::BorderlessWindow : WindowMode::Windowed;
+}
+
+const char* window_mode_label(WindowMode mode) noexcept {
+    switch (mode) {
+        case WindowMode::FullscreenBorderless: return "全屏（无边框，覆盖显示器）";
+        case WindowMode::Fullscreen: return "全屏（覆盖显示器）";
+        case WindowMode::BorderlessWindow: return "无边框窗口";
+        default: return "窗口化";
+    }
 }
 
 CaptureRect map_client_to_desktop(const CaptureRect& client_on_screen,
@@ -362,11 +476,311 @@ CenterCrop center_region_for_roi(int client_width, int client_height,
     return crop;
 }
 
+namespace {
+
+std::wstring utf8_to_wide_local(std::string_view s) {
+    if (s.empty()) return {};
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring out(static_cast<std::size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n);
+    return out;
+}
+
+std::wstring exe_dir_w() {
+    std::wstring buf(260, L'\0');
+    for (;;) {
+        const DWORD n = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+        if (n == 0) return L".";
+        if (n < buf.size() || buf.size() >= 32768) {
+            buf.resize(n);
+            break;
+        }
+        buf.resize(buf.size() * 2);
+    }
+    const std::filesystem::path p(buf);
+    return p.parent_path().empty() ? std::wstring(L".") : p.parent_path().wstring();
+}
+
+// 窗口探针日志路径：环境变量 APEX_WINDOW_PROBE_PATH 优先；默认 <exe 目录>/_scratch/window_probe.log。
+std::filesystem::path window_probe_path() {
+    const char* env = std::getenv("APEX_WINDOW_PROBE_PATH");
+    if (env != nullptr && *env != '\0') {
+        return std::filesystem::path(utf8_to_wide_local(env));
+    }
+    return std::filesystem::path(exe_dir_w()) / L"_scratch" / L"window_probe.log";
+}
+
+std::string window_probe_path_utf8() {
+    const std::filesystem::path p = window_probe_path();
+    return wide_to_utf8(p.wstring().c_str());
+}
+
+std::string log_safe(std::wstring_view s, std::size_t max_chars = 200) {
+    std::wstring w;
+    w.reserve(std::min<std::size_t>(s.size(), max_chars) + 3);
+    for (std::size_t i = 0; i < s.size() && i < max_chars; ++i) {
+        const wchar_t c = s[i];
+        w.push_back((c < 0x20 || c == 0x7F) ? L' ' : c);
+    }
+    if (s.size() > max_chars) w += L"...";
+    const std::string u = wide_to_utf8(w.c_str());
+    std::string out;
+    out.reserve(u.size() + 8);
+    for (const char ch : u) {
+        if (ch == '"' || ch == '\\') out.push_back('\\');
+        out.push_back(ch);
+    }
+    return out;
+}
+
+std::string local_timestamp() {
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d:%02d.%03d", st.wYear, st.wMonth,
+                  st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+    return std::string(buf);
+}
+
+std::wstring query_process_basename(DWORD pid) {
+    if (pid == 0) return {};
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (h == nullptr) return {};
+    wchar_t buf[32768];
+    DWORD n = static_cast<DWORD>(std::size(buf));
+    std::wstring name;
+    if (QueryFullProcessImageNameW(h, 0, buf, &n) != FALSE) {
+        const std::wstring_view all(buf, n);
+        const std::size_t slash = all.find_last_of(L"\\/");
+        name = std::wstring(slash == std::wstring_view::npos ? all : all.substr(slash + 1));
+    }
+    CloseHandle(h);
+    return name;
+}
+
+bool client_covers_monitor(const WindowCandidate& c, const RECT& monitor) {
+    return c.client_width > 0 && c.client_height > 0 && c.client_left <= monitor.left &&
+           c.client_top <= monitor.top && c.client_left + c.client_width >= monitor.right &&
+           c.client_top + c.client_height >= monitor.bottom;
+}
+
+// 填充单个窗口的候选信息（扫描与状态页共用）。
+WindowCandidate describe_window(HWND hwnd, DWORD own_pid, int z_order) {
+    WindowCandidate c;
+    if (hwnd == nullptr || !IsWindow(hwnd)) return c;
+    c.hwnd = reinterpret_cast<std::uintptr_t>(hwnd);
+    c.z_order = z_order;
+    c.visible = IsWindowVisible(hwnd) != FALSE;
+    c.minimized = IsIconic(hwnd) != FALSE;
+    c.top_level = true;  // EnumWindows 只枚举顶层；状态页查询的也是游戏顶层窗口
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    c.pid = pid;
+    c.own_process = pid == own_pid;
+    c.process_name = query_process_basename(pid);
+    wchar_t title[512] = {};
+    wchar_t cls[256] = {};
+    GetWindowTextW(hwnd, title, static_cast<int>(std::size(title)));
+    GetClassNameW(hwnd, cls, static_cast<int>(std::size(cls)));
+    c.title = title;
+    c.class_name = cls;
+    RECT wr{};
+    RECT cr{};
+    if (GetWindowRect(hwnd, &wr)) {
+        c.win_left = wr.left;
+        c.win_top = wr.top;
+        c.win_right = wr.right;
+        c.win_bottom = wr.bottom;
+    }
+    if (GetClientRect(hwnd, &cr)) {
+        c.client_width = cr.right - cr.left;
+        c.client_height = cr.bottom - cr.top;
+        POINT origin{0, 0};
+        if (ClientToScreen(hwnd, &origin)) {
+            c.client_left = origin.x;
+            c.client_top = origin.y;
+        }
+    }
+    c.style = static_cast<std::uint32_t>(GetWindowLongPtrW(hwnd, GWL_STYLE));
+    c.ex_style = static_cast<std::uint32_t>(GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
+    c.style_popup = (c.style & WS_POPUP) != 0;
+    c.style_caption = (c.style & WS_CAPTION) == WS_CAPTION;
+    c.tool_window = (c.ex_style & WS_EX_TOOLWINDOW) != 0;
+    c.owned = GetWindow(hwnd, GW_OWNER) != nullptr;
+    c.dpi = GetDpiForWindow(hwnd);
+    HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (mon != nullptr && GetMonitorInfoW(mon, &mi)) {
+        c.covers_monitor = client_covers_monitor(c, mi.rcMonitor);
+    }
+    return c;
+}
+
+struct WindowEnumContext {
+    DWORD own_pid = 0;
+    int z = 0;
+    std::vector<WindowCandidate> candidates;
+};
+
+BOOL CALLBACK enum_all_visible_windows(HWND hwnd, LPARAM lparam) {
+    auto* ctx = reinterpret_cast<WindowEnumContext*>(lparam);
+    if (!IsWindowVisible(hwnd)) return TRUE;
+    ctx->candidates.push_back(describe_window(hwnd, ctx->own_pid, ctx->z++));
+    return TRUE;
+}
+
+std::string candidate_skip_reason(const WindowCandidate& c, ApexWindowMatch match,
+                                  bool& has_any_game_process) {
+    if (match_apex_window(c) == ApexWindowMatch::GameProcess && c.top_level && !c.own_process &&
+        !c.tool_window && !c.owned) {
+        has_any_game_process = true;
+    }
+    if (c.own_process) return "skip:own-process";
+    if (!c.top_level) return "skip:not-top-level";
+    if (c.tool_window) return "skip:tool-window";
+    if (c.owned) return "skip:owned";
+    if (c.minimized) return "skip:minimized";
+    if (c.client_width <= 0 || c.client_height <= 0) return "skip:empty-client";
+    if (match == ApexWindowMatch::None) return "skip:no-match";
+    return {};
+}
+
+// 把全部可见顶层窗口与选择结论写入探针日志（追加；文件超过 4MB 时从头写，避免无限增长）。
+void write_window_probe(const char* reason, const std::vector<WindowCandidate>& candidates,
+                        std::size_t selected, DWORD own_pid) {
+    const bool has_selected = selected < candidates.size();
+    const std::filesystem::path path = window_probe_path();
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    std::string out;
+    out.reserve(2048 + candidates.size() * 320);
+    out += "===== window_probe ";
+    out += local_timestamp();
+    out += " reason=";
+    out += reason;
+    out += " own_pid=" + std::to_string(static_cast<unsigned long>(own_pid));
+    out += " candidates=" + std::to_string(candidates.size());
+    if (has_selected) {
+        const WindowCandidate& s = candidates[selected];
+        const ApexWindowMatch m = match_apex_window(s);
+        out += " SELECTED[" + std::to_string(selected) + "] hwnd=0x";
+        char hwnd_buf[32];
+        std::snprintf(hwnd_buf, sizeof(hwnd_buf), "%llX",
+                      static_cast<unsigned long long>(s.hwnd));
+        out += hwnd_buf;
+        out += " pid=" + std::to_string(static_cast<unsigned long>(s.pid));
+        out += " exe=\"" + log_safe(s.process_name) + "\"";
+        out += " title=\"" + log_safe(s.title) + "\"";
+        out += " class=\"" + log_safe(s.class_name) + "\"";
+        out += " match=";
+        out += apex_window_match_name(m);
+        const bool borderless = !s.style_caption;
+        const WindowMode wm =
+            s.covers_monitor
+                ? (borderless ? WindowMode::FullscreenBorderless : WindowMode::Fullscreen)
+                : (borderless ? WindowMode::BorderlessWindow : WindowMode::Windowed);
+        out += " style=0x";
+        char style_buf[16];
+        std::snprintf(style_buf, sizeof(style_buf), "%08X", s.style);
+        out += style_buf;
+        out += " exstyle=0x";
+        std::snprintf(style_buf, sizeof(style_buf), "%08X", s.ex_style);
+        out += style_buf;
+        char rect_buf[160];
+        std::snprintf(rect_buf, sizeof(rect_buf),
+                      " win=(%d,%d)-(%d,%d) %dx%d client=%dx%d@(%d,%d) covers=%d dpi=%u z=%d temp_mode=%s",
+                      s.win_left, s.win_top, s.win_right, s.win_bottom,
+                      s.win_right - s.win_left, s.win_bottom - s.win_top, s.client_width,
+                      s.client_height, s.client_left, s.client_top, s.covers_monitor ? 1 : 0,
+                      s.dpi, s.z_order, window_mode_label(wm));
+        out += rect_buf;
+    } else {
+        out += " SELECTED=none";
+    }
+    out += " =====\n";
+    bool has_any_game_process = false;
+    for (std::size_t i = 0; i < candidates.size(); ++i) {
+        const WindowCandidate& c = candidates[i];
+        const ApexWindowMatch m = match_apex_window(c);
+        std::string status;
+        if (i == selected) {
+            status = "SELECTED";
+        } else {
+            const std::string skip = candidate_skip_reason(c, m, has_any_game_process);
+            status = skip.empty() ? "candidate" : skip;
+        }
+        char head[64];
+        std::snprintf(head, sizeof(head), "[%02zu] %-20s pid=%-6lu", i, status.c_str(),
+                      static_cast<unsigned long>(c.pid));
+        out += head;
+        out += " exe=\"" + log_safe(c.process_name) + "\"";
+        out += " title=\"" + log_safe(c.title) + "\"";
+        out += " class=\"" + log_safe(c.class_name) + "\"";
+        char rest[256];
+        std::snprintf(rest, sizeof(rest),
+                      " style=0x%08X exstyle=0x%08X win=(%d,%d)-(%d,%d) %dx%d client=%dx%d@(%d,%d) covers=%d dpi=%u z=%d match=%s\n",
+                      c.style, c.ex_style, c.win_left, c.win_top, c.win_right, c.win_bottom,
+                      c.win_right - c.win_left, c.win_bottom - c.win_top, c.client_width,
+                      c.client_height, c.client_left, c.client_top, c.covers_monitor ? 1 : 0,
+                      c.dpi, c.z_order, apex_window_match_name(m));
+        out += rest;
+    }
+    out += "\n";
+    std::uintmax_t size = 0;
+    if (std::filesystem::exists(path, ec)) size = std::filesystem::file_size(path, ec);
+    const bool truncate = ec || size > 4u * 1024u * 1024u;
+    FILE* f = _wfopen(path.c_str(), truncate ? L"wb" : L"ab");
+    if (f != nullptr) {
+        std::fwrite(out.data(), 1, out.size(), f);
+        std::fclose(f);
+    }
+}
+
+struct WindowScanResult {
+    HWND hwnd = nullptr;
+    std::vector<WindowCandidate> candidates;
+    std::size_t selected = 0;
+};
+
+// 完整枚举 + 选择 + 探针日志（首次、选择变化或每 30s 写一次完整快照）。
+WindowScanResult scan_apex_windows(const char* reason) {
+    WindowScanResult out;
+    WindowEnumContext ctx;
+    ctx.own_pid = GetCurrentProcessId();
+    EnumWindows(enum_all_visible_windows, reinterpret_cast<LPARAM>(&ctx));
+    out.candidates = std::move(ctx.candidates);
+    out.selected = select_apex_window_index(out.candidates);
+    if (out.selected < out.candidates.size()) {
+        const WindowCandidate& c = out.candidates[out.selected];
+        out.hwnd = reinterpret_cast<HWND>(c.hwnd);
+    }
+
+    static std::mutex probe_mu;
+    static Clock::time_point last_probe{};
+    static std::uintptr_t last_selected = 0;
+    static bool wrote_once = false;
+    std::lock_guard<std::mutex> lk(probe_mu);
+    const Clock::time_point now = Clock::now();
+    const std::uintptr_t selected_hwnd = reinterpret_cast<std::uintptr_t>(out.hwnd);
+    const bool changed = !wrote_once || selected_hwnd != last_selected;
+    const bool periodic =
+        wrote_once && (now - last_probe) >= std::chrono::seconds(30);
+    if (!wrote_once || changed || periodic) {
+        write_window_probe(reason, out.candidates, out.selected, ctx.own_pid);
+        last_probe = now;
+        last_selected = selected_hwnd;
+        wrote_once = true;
+    }
+    return out;
+}
+
+}  // namespace
+
 HWND find_apex_window() {
-    ApexSearch search;
-    search.own_pid = GetCurrentProcessId();
-    EnumWindows(enum_apex_windows, reinterpret_cast<LPARAM>(&search));
-    return search.found;
+    const WindowScanResult scan = scan_apex_windows("find");
+    return scan.hwnd;
 }
 
 // ---- Capture::Impl ----
@@ -390,6 +804,8 @@ struct Capture::Impl {
     int desktop_w_ = 0;
     int desktop_h_ = 0;
     int roi_side_px_ = kRoiSideDefaultPx;
+    // 游戏窗口重扫节流（窗口启动顺序/切换后自动改抓正确窗口；见 ensure_window）。
+    Clock::time_point last_window_scan_{};
 
     // 环境诊断（init_dxgi 时记录）。
     UINT feature_level_ = 0;
@@ -504,17 +920,60 @@ void Capture::Impl::degrade_to_gdi(const std::string& reason) {
     last_error = reason;
 }
 
-// 窗口句柄失效（游戏重启等）时尝试重新查找一次；最小化/隐藏时本轮不出帧。
+// 窗口句柄失效（游戏重启等）或周期性重扫（启动顺序/窗口切换）：按进程名优先重选游戏窗口。
+// 只在候选严格优于当前窗口时切换（等价窗口不抖动）；当前窗口最小化/隐藏时本轮不出帧。
 bool Capture::Impl::ensure_window() {
-    if (!IsWindow(hwnd)) {
-        const HWND found = find_apex_window();
-        if (!found) {
+    const Clock::time_point now = Clock::now();
+    const bool current_ok = hwnd != nullptr && IsWindow(hwnd) && IsWindowVisible(hwnd) &&
+                            !IsIconic(hwnd);
+    const bool due = !current_ok || last_window_scan_.time_since_epoch().count() == 0 ||
+                     (now - last_window_scan_) >= std::chrono::milliseconds(1000);
+    if (due) {
+        const WindowScanResult scan = scan_apex_windows(current_ok ? "refresh" : "rescan");
+        last_window_scan_ = now;
+        if (scan.hwnd != nullptr) {
+            bool take = !current_ok || hwnd == nullptr;
+            if (!take && scan.hwnd != hwnd) {
+                const WindowCandidate& best = scan.candidates[scan.selected];
+                const WindowCandidate* current = nullptr;
+                for (const WindowCandidate& c : scan.candidates) {
+                    if (reinterpret_cast<HWND>(c.hwnd) == hwnd) {
+                        current = &c;
+                        break;
+                    }
+                }
+                // 仅当新候选在「进程名优先级 > 覆盖显示器 > 客户区面积」上严格更优才切换；
+                // 完全同级（例如同一游戏的两个同尺寸窗口互换 Z 序）保持当前窗口，避免来回抖动。
+                // 当前窗口已不在候选里（被隐藏/销毁）时直接切换。
+                if (current == nullptr) {
+                    take = true;
+                } else {
+                    const ApexWindowMatch mb = match_apex_window(best);
+                    const ApexWindowMatch mc = match_apex_window(*current);
+                    if (mb != mc) {
+                        take = static_cast<int>(mb) > static_cast<int>(mc);
+                    } else if (best.covers_monitor != current->covers_monitor) {
+                        take = best.covers_monitor;
+                    } else {
+                        const long long best_area =
+                            static_cast<long long>(best.client_width) * best.client_height;
+                        const long long cur_area =
+                            static_cast<long long>(current->client_width) *
+                            current->client_height;
+                        take = best_area > cur_area;
+                    }
+                }
+            }
+            if (take) hwnd = scan.hwnd;
+        } else if (!current_ok) {
+            hwnd = nullptr;
             last_error = "Apex window not found";
             return false;
         }
-        hwnd = found;
     }
-    if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return false;
+    if (hwnd == nullptr || !IsWindow(hwnd) || !IsWindowVisible(hwnd) || IsIconic(hwnd)) {
+        return false;
+    }
     return true;
 }
 
@@ -1324,7 +1783,7 @@ bool Capture::Impl::acquire_gdi(Frame& out) {
 // 抓屏路径、GPU 预处理池状态、D3D 特性级别。按需调用（枚举适配器），抓屏线程约 1 秒一次。
 std::string Capture::Impl::environment_text() const {
     auto fmt = [](const char* f, auto... args) {
-        char buf[1024];
+        char buf[4096];
         std::snprintf(buf, sizeof(buf), f, args...);
         return std::string(buf);
     };
@@ -1345,27 +1804,35 @@ std::string Capture::Impl::environment_text() const {
         s += " | display=- | adapter_used=-";
     }
 
-    // 客户区尺寸/位置 + 窗口状态（窗口化 / 无边框窗口 / 全屏覆盖显示器）。
+    // 客户区尺寸/位置 + 选中窗口明细（标题/类名/进程/样式/完整矩形/DPI）+ 窗口状态。
+    // 误选到浏览器/启动器等"含 apex 标题"的窗口时，这里的 exe/class/title 可直接定位。
     CaptureRect client{};
     const bool have_client = hwnd && IsWindow(hwnd) && client_rect_on_screen(client);
     if (have_client) {
         s += fmt(" | client=%dx%d screen=(%d,%d)-(%d,%d)", client.width(), client.height(),
                  client.left, client.top, client.right, client.bottom);
+        const WindowCandidate wc = describe_window(hwnd, GetCurrentProcessId(), 0);
+        s += fmt(" | game_window=\"%s\" class=\"%s\" pid=%lu exe=\"%s\"",
+                 log_safe(wc.title).c_str(), log_safe(wc.class_name).c_str(),
+                 static_cast<unsigned long>(wc.pid), log_safe(wc.process_name).c_str());
+        s += fmt(" style=0x%08X exstyle=0x%08X win=(%d,%d)-(%d,%d) %dx%d dpi=%u match=%s",
+                 wc.style, wc.ex_style, wc.win_left, wc.win_top, wc.win_right, wc.win_bottom,
+                 wc.win_right - wc.win_left, wc.win_bottom - wc.win_top, wc.dpi,
+                 apex_window_match_name(match_apex_window(wc)));
         MONITORINFO mi{};
         mi.cbSize = sizeof(mi);
         const HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         const bool have_mon = mon && GetMonitorInfoW(mon, &mi);
-        const LONG style = GetWindowLongW(hwnd, GWL_STYLE);
-        const bool borderless = (style & WS_POPUP) != 0 && (style & WS_CAPTION) != WS_CAPTION;
-        bool covers = false;
+        CaptureRect monitor{};
         if (have_mon) {
-            covers = client.left <= mi.rcMonitor.left && client.top <= mi.rcMonitor.top &&
-                     client.right >= mi.rcMonitor.right && client.bottom >= mi.rcMonitor.bottom;
+            monitor = CaptureRect{mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right,
+                                  mi.rcMonitor.bottom};
+            s += fmt(" monitor=%dx%d@(%d,%d)", monitor.width(), monitor.height(), monitor.left,
+                     monitor.top);
         }
-        const char* wstate = covers ? (borderless ? "全屏（无边框，覆盖显示器）" : "全屏（覆盖显示器）")
-                             : borderless ? "无边框窗口"
-                                          : "窗口化";
-        s += fmt(" window=%s", wstate);
+        const WindowMode window_mode =
+            classify_window_mode(client, monitor, wc.style_popup, wc.style_caption);
+        s += fmt(" window=%s", window_mode_label(window_mode));
         if (mode == Mode::DesktopDuplication && desktop_w_ > 0) {
             const CenterCrop crop = center_region_for_roi(client.width(), client.height(), roi_side_px_);
             if (crop.valid()) {
@@ -1377,11 +1844,13 @@ std::string Capture::Impl::environment_text() const {
                 if (!region.empty()) {
                     s += fmt(" | region=%dx%d@%d,%d", region.width(), region.height(), region.left,
                              region.top);
+                    s += " region_basis=screen";
                 }
             }
         }
+        s += " | probe_log=" + window_probe_path_utf8();
     } else {
-        s += " | client=- window=-";
+        s += " | client=- window=- | probe_log=" + window_probe_path_utf8();
     }
 
     s += " | capture_path=";

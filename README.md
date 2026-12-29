@@ -8,7 +8,7 @@ C++20 · Win32 / D3D11 / D3D12 · DirectML · ONNX Runtime · YOLO26m · Dear Im
   <img alt="Windows x64" src="https://img.shields.io/badge/Windows-x64-0078D4?logo=windows&logoColor=white">
   <img alt="DirectML" src="https://img.shields.io/badge/DirectML-1.15.4-0078D4">
   <img alt="ONNX Runtime" src="https://img.shields.io/badge/ONNX%20Runtime-1.24.4-005CED?logo=onnx&logoColor=white">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-87%2F87-brightgreen">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-98%2F98-brightgreen">
 </p>
 
 `apex_helper` 以 Apex Legends 画面为验证场景，把「DXGI 捕获 → D3D11 GPU 预处理 → 共享缓冲零拷贝 → DirectML 推理 → 多类别选靶 → 比例控制 → 硬件输入注入」做成一条可观测、可回退的毫秒级闭环。项目的重点是**超高速实时 YOLO 推理架构**：用分段计时与消融数据说明每一步优化的收益，并保留完整的回退路径。
@@ -25,7 +25,8 @@ C++20 · Win32 / D3D11 / D3D12 · DirectML · ONNX Runtime · YOLO26m · Dear Im
 - **可调帧预算**：`target_fps` 范围 30–500（默认 240），每轮预算 `1000 / target_fps` ms；高分辨率可等待定时器负责补齐，超出预算不追帧。
 - **多类别检测与稳定选靶**：解析 ONNX 元数据类别表（敌人 / 队友 / 倒地 / 装置）；按 敌人 → 倒地 的类别优先级选靶；端到端输出只做 IoU ≥ 0.65 的同类重复框清理；候选目标带时间滞回。
 - **比例控制瞄准 + 输入时序编排**：只有 4 个行为参数，步长按剩余误差收敛、0.75 px 死区、永不越过目标；物理键经 kmBoxNet 转为硬件 HID 注入，支持方向过渡、移动脉冲（Lurch）与高频跳跃节拍（Turbo Jump）；SendInput 备用。
-- **可观测与可交付**：`ai_timing.log` v4 分段日志与状态页（含 DPI awareness / dpi_scale / 客户区诊断）；逐像素 Alpha 的 ImGui 叠加层（UI 渲染上限 60 FPS，按当前显示器工作区 clamp/等比收缩，处理 WM_DPICHANGED）；exe 清单合并 `requireAdministrator` UAC 与 PerMonitorV2 DPI 感知；`make_dist.ps1` 生成自包含分发包并自检依赖；Release **87 / 87** 用例、**29,505** 断言通过。
+- **可观测与可交付**：`ai_timing.log` v4 分段日志与状态页（含 DPI awareness / dpi_scale / 客户区诊断、选中窗口的标题/类名/进程/样式/矩形与窗口模式）；逐像素 Alpha 的 ImGui 叠加层（UI 渲染上限 60 FPS，按当前显示器工作区 clamp/等比收缩，处理 WM_DPICHANGED）；exe 清单合并 `requireAdministrator` UAC 与 PerMonitorV2 DPI 感知；`make_dist.ps1` 生成自包含分发包并自检依赖；Release **98 / 98** 用例、**29,613** 断言通过。
+- **游戏窗口精准识别**：按进程名 `r5apex.exe`（含 `r5apex_dx12.exe` / `r5apex_dx11.exe`）优先选择游戏主窗口，标题/类名子串仅作回退；排除 helper 自身窗口、工具窗口、owner 弹出层与最小化窗口；周期重扫可在“先开助手、后开游戏”或窗口切换时自动改抓正确窗口。每次选择把全部可见顶层窗口写入 `<exe 目录>/_scratch/window_probe.log`（可用 `APEX_WINDOW_PROBE_PATH` 覆盖），状态页/`ai_timing.log` 同步显示选中窗口的 `exe/title/class/style/win/client/dpi/match`。修复窗口化/全屏下误选浏览器、EA app 等 “Apex” 标题窗口导致的 ROI 中心偏移与坐标不准。
 
 ## 架构：采集与推理解耦，稳态 4.18 ms 一轮
 
@@ -171,7 +172,7 @@ powershell -ExecutionPolicy Bypass -File scripts\make_dist.ps1    # 生成 dist/
 | `src/strafe.*`、`src/hook.*` | `autoexec.cfg` 解析；方向集合与过渡；Lurch / Turbo Jump 状态机；`WH_KEYBOARD_LL` 观察与回显过滤 |
 | `src/output*` | 后端接口；kmBoxNet UDP 硬件注入（含 VK → HID usage）与 SendInput 备用 |
 | `src/gui.*`、`src/config.*` | 逐像素 Alpha 叠加层（D3D11 离屏 + `UpdateLayeredWindow`，UI 60 FPS 上限）；配置默认值/夹紧/JSON |
-| `tests/` | doctest：aim / capture / capture feed reuse / config / inference / output / strafe |
+| `tests/` | doctest：aim / capture / capture feed reuse / config / inference / output / strafe / window select（窗口选择 + 窗口化坐标链） |
 | `scripts/` | `fetch_deps.ps1`、`convert_fp16.py`、`make_dist.ps1`、`config.dist.json` |
 | `docs/` | [安装教学.md](docs/安装教学.md) |
 | `third_party/` | vendored imgui、doctest、nlohmann/json、kmBox SDK、DXC |
@@ -185,6 +186,8 @@ powershell -ExecutionPolicy Bypass -File scripts\make_dist.ps1    # 生成 dist/
 | V1.3 | `02aed07` | 零拷贝 GPU 输入链、`target_fps`（30–500，默认 240）、20 ms 等帧、`Map` 兼容回退、日志 v3 |
 | V1.4 | `69ab2ec` | FP16 默认模型 + FP32 自动回退、DML 会话调优（CPU-sync spinning + 高优先级队列）、`convert_fp16.py` |
 | V1.5 | `48ec28c` | 无新帧复用旧帧、PaceTimer 高分辨率节拍、日志 v4（复用次数 / 帧龄）、测试 82 / 82 |
+| V1.6 | `e07da3d` / `702cfad` | 检测区域单参数语义（边长 = `roi_side_px`）、旧 FOV 自动迁移、派生吸附半径、1080p/DPI 适配、测试 87 / 87 |
+| V1.6.1 | 本提交 | 游戏窗口按进程名匹配 + 排除自身/工具/owner/最小化窗口 + 周期重扫 + `window_probe.log` 探针、窗口模式判定修正、窗口化非零原点坐标链回归；测试 98 / 98 |
 
 > 未发布 V1.2 tag；版本线以仓库实际 tag 为准。
 
@@ -199,7 +202,7 @@ powershell -ExecutionPolicy Bypass -File scripts\make_dist.ps1    # 生成 dist/
 
 ## 测试
 
-Release x64：**87 / 87** 用例、**29,505** 断言全部通过（doctest 2.4.11；含真实 26m-416 模型的推理契约用例）。覆盖瞄准比例控制 / 滞回 / 有效吸附半径 / 类别优先级、抓屏 ROI 单参数语义与预处理、派生半径公式与旧 FOV 迁移、工作区窗口 clamp、无新帧复用（槽位不被覆盖、路径切换清理）、配置默认值 / 夹紧 / JSON 往返、推理输出布局与 NMS、VK → HID 映射与后端映射，以及方向过渡、Lurch、Turbo Jump 的时序。
+Release x64：**98 / 98** 用例、**29,613** 断言全部通过（doctest 2.4.11；含真实 26m-416 模型的推理契约用例）。覆盖瞄准比例控制 / 滞回 / 有效吸附半径 / 类别优先级、抓屏 ROI 单参数语义与预处理、派生半径公式与旧 FOV 迁移、工作区窗口 clamp、无新帧复用（槽位不被覆盖、路径切换清理）、配置默认值 / 夹紧 / JSON 往返、推理输出布局与 NMS、VK → HID 映射与后端映射、方向过渡 / Lurch / Turbo Jump 时序，以及游戏窗口选择（进程名优先、全屏 r5apex 压过顶层 981×641 同名干扰窗口、排除自身/工具/owner/最小化/子窗口、回退分级）与窗口化非零原点 `981×641@(667,248) / ROI=443 / model=416` 的模型坐标 → 客户区坐标 → 选靶 → 输出位移全链路。
 
 ```powershell
 build-release\bin\apex_tests.exe

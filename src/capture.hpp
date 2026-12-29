@@ -134,6 +134,82 @@ CenterCrop center_region_for_roi(int client_width, int client_height, int roi_si
 // 标题或类名中是否包含 "apex"（ASCII 不区分大小写）。纯函数，供 find_apex_window 与测试使用。
 bool window_name_matches_apex(std::wstring_view title, std::wstring_view class_name);
 
+// ---------------------------------------------------------------------------
+// 游戏窗口识别（纯数据 + 纯逻辑，便于单测）
+// ---------------------------------------------------------------------------
+// 背景：窗口标题/类名子串匹配会误选其它含 "apex" 的顶层窗口（例如浏览器标签页
+// "Apex Legends - YouTube" / EA app / 启动器），旧实现还只取 Z 序第一个匹配；
+// 窗口化原点非零时，误选窗口会让 ROI 中心 / 客户区基准整体偏移，表现为坐标不准。
+// 识别优先级：r5apex*.exe 进程名（权威） > 精确标题/已知游戏类 > 标题/类名子串（兼容回退）。
+
+// 顶层窗口候选（Win32 枚举填充；纯逻辑测试可手工构造）。
+struct WindowCandidate {
+    std::uintptr_t hwnd = 0;
+    unsigned long pid = 0;
+    std::wstring process_name;  // 可执行文件名（basename），例如 L"r5apex.exe"；查询失败为空
+    std::wstring title;
+    std::wstring class_name;
+    bool visible = false;
+    bool minimized = false;
+    bool tool_window = false;   // WS_EX_TOOLWINDOW
+    bool owned = false;         // 有 owner（对话框/弹出层）
+    bool own_process = false;   // 属于 helper 自身进程（如叠加层）
+    bool top_level = true;      // EnumWindows 只枚举顶层窗口；子窗口不参与选择
+    int z_order = 0;            // 枚举序号（0 = 最靠前）
+    int win_left = 0;
+    int win_top = 0;
+    int win_right = 0;
+    int win_bottom = 0;
+    int client_width = 0;
+    int client_height = 0;
+    int client_left = 0;        // 客户区左上角（屏幕坐标）
+    int client_top = 0;
+    bool covers_monitor = false;  // 客户区完全覆盖其所在显示器
+    bool style_popup = false;     // WS_POPUP
+    bool style_caption = false;   // WS_CAPTION
+    std::uint32_t style = 0;
+    std::uint32_t ex_style = 0;
+    unsigned dpi = 0;             // GetDpiForWindow
+};
+
+// 匹配分级（数值越大越可信；None 不参与选择）。
+enum class ApexWindowMatch : int {
+    None = 0,
+    TitleSubstring = 1,          // 标题/类名包含 apex（兼容回退；可能误选）
+    ExactTitleOrGameClass = 2,   // 标题精确为 "Apex Legends" 或已知游戏类（仍可能是同名干扰窗口）
+    GameProcess = 3,             // 进程名 r5apex.exe / r5apex_dx12.exe（权威）
+};
+
+// 进程名（可带路径，只取 basename）是否为 Apex 游戏进程；大小写不敏感。
+bool process_name_matches_apex(std::wstring_view process_name) noexcept;
+
+// 单个候选的匹配分级。
+ApexWindowMatch match_apex_window(const WindowCandidate& candidate) noexcept;
+
+// 匹配分级名字（"process" / "exact-title-or-class" / "title-substring" / "none"）。
+const char* apex_window_match_name(ApexWindowMatch match) noexcept;
+
+// 候选排序：匹配分级高者优先；同级覆盖显示器者优先；再按客户区面积大者优先；最后 Z 序靠前。
+// 返回 true 表示 a 严格优于 b。
+bool apex_window_better(const WindowCandidate& a, const WindowCandidate& b) noexcept;
+
+// 从候选列表选择最佳窗口下标；无可用匹配返回 candidates.size()。
+// 规则：
+//   - 排除：非顶层 / 不可见 / 最小化 / 工具窗口 / 有 owner / helper 自身进程 / 客户区为空。
+//   - 只要存在 r5apex 进程候选（即使最小化/不可用），就绝不回退到其它仅标题匹配的窗口。
+std::size_t select_apex_window_index(const std::vector<WindowCandidate>& candidates) noexcept;
+
+// 窗口显示模式（用于状态页/日志；基于“选中窗口”的真实客户区矩形与样式）。
+enum class WindowMode {
+    FullscreenBorderless,  // 客户区覆盖显示器且无标题栏：无边框全屏
+    Fullscreen,            // 客户区覆盖显示器但有标题栏样式
+    BorderlessWindow,      // 无标题栏但未覆盖显示器
+    Windowed,              // 普通窗口化
+};
+WindowMode classify_window_mode(const CaptureRect& client_on_screen, const CaptureRect& monitor_rect,
+                                bool style_popup, bool style_caption) noexcept;
+const char* window_mode_label(WindowMode mode) noexcept;
+
 // 把屏幕坐标（虚拟桌面坐标）中的客户区矩形映射到某显示器桌面纹理内的像素矩形。
 //   client_on_screen : 窗口客户区在屏幕上的矩形（GetClientRect + ClientToScreen）
 //   output_origin_x/y: 显示器桌面原点（DXGI_OUTPUT_DESC.DesktopCoordinates.left/top）
@@ -156,9 +232,11 @@ bool crop_bgra(const std::uint8_t* src,
                const CaptureRect& region,
                Frame& out);
 
-// 查找 Apex 窗口：按 Z 序（最靠前优先）枚举可见、未最小化、客户区非空的顶层窗口，
-// 标题或类名含 "apex"（ASCII 不区分大小写）即匹配；跳过本进程自己的窗口（如叠加层）。
-// 找不到返回 nullptr，调用方（引擎）轮询重试。
+// 查找 Apex 窗口：枚举可见顶层窗口，按进程名（r5apex*.exe）优先、标题/类名回退的纯逻辑打分选择；
+// 排除 helper 自身窗口、工具窗口、有 owner 的弹出层、最小化窗口；找不到返回 nullptr。
+// 每次完整枚举会按需把全部可见顶层窗口的标题/类名/pid/进程名/矩形/样式写入窗口探针日志
+// （默认 <exe 目录>/_scratch/window_probe.log，可用环境变量 APEX_WINDOW_PROBE_PATH 覆盖）。
+// 调用方（引擎）轮询重试；窗口选择变化由 Capture::ensure_window 的周期重扫自动切换。
 HWND find_apex_window();
 
 class Capture {
